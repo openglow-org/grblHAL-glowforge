@@ -118,9 +118,9 @@
                              re-strike. Loaded into $35 at every
                              precompute (boot included) and at every
                              arm, in RAM only - the stored $35 is never
-                             written, $$ reports the floor in force,
-                             and a $35 typed by a sender is overwritten
-                             on the spot.
+                             written. A $35 typed by a sender reads
+                             back in $$ until the next arm (or an M102
+                             key reload) loads the floor again.
     laser_pulse_ticks        density base period in ticks of the x8
                              reference tick, 28160 Hz (default 20 =
                              710 us); the stream scales it to the tick
@@ -219,6 +219,7 @@
 #include <unistd.h>
 
 #define BUTTON_TIMEOUT_S_DEFAULT 300.0f
+#define PRESS_PROMPT_REPEAT_S    30.0       /* the press line, said again while the first arm waits */
 #define DISARM_S_DEFAULT         60.0f
 
 /* Hardware PWM resolution: the power byte's 7 bits are written raw into
@@ -242,6 +243,10 @@
  * Below this a period is skipped and its debt carried, so a low level
  * arrives as fewer full-width pulses rather than stubs. */
 #define PULSE_MIN_TICKS_DEFAULT 3.0f
+
+/* Past the stream's longest period (stepper_stream.c), which clamps both
+ * keys again: only a bound that fits the unsigned cast. */
+#define PULSE_TICKS_CEILING 65535.0f
 
 /* The S-range floor, percent of full, loaded into $35 at every
  * precompute. Density: the lowest density that still marks (bench:
@@ -303,6 +308,7 @@ static double next_emission_check;  /* ~1 Hz witness pacing */
 /* Witness checks in a row that read no count; this many is a blind
  * witness (about 3 s at the 1 Hz pacing). */
 #define WITNESS_BLIND_MAX 3
+/* One relock and one ALARM:3 per blind episode; no re-alarm while it stays blind. */
 static int witness_blind;
 static on_program_completed_ptr on_program_completed;
 static spindle_ptrs_t *hal_spindle;         /* the registered spindle's table entry */
@@ -546,10 +552,8 @@ static bool pump (long timeout_us)
     return protocol_execute_realtime();
 }
 
-/* All latch writes go through the stream engine's serialized writer:
- * the shipper's run-start relight must be atomic against a concurrent
- * disarm here, or it can re-unlock a latch this module just locked.
- * The writer records the owner and retries; a lock that still fails
+/* All latch writes go through the stream engine's serialized writer,
+ * which records the owner and retries; a lock that still fails
  * faults the stream, an unlock that fails returns false. */
 static bool latch_lock (bool lock)
 {
@@ -585,6 +589,21 @@ bool gflaser_arming (void)
  * second one, so the re-arm ends there, before the window and the cycle
  * start, and the job stays held (rearm_held). True when the byte is
  * taken here. */
+/* The sender's lines filled the receive ring while an arm waited: the core
+ * reads no line during the wait, so a sender whose status polls carry a
+ * line end fills it in a long enough wait. The arm is refused as a
+ * timeout is (the latch relocked, the alarm, the reset), with words that
+ * say so rather than blame the sender's flow control. True when an arm
+ * was waiting; false, and nothing changes, outside an arm. */
+bool gflaser_overrun_cancels_arm (void)
+{
+    if(!atomic_load(&arming))
+        return false;
+    arm_refuse("laser arm canceled: the receive buffer filled during the button wait - "
+               "press the button sooner, or poll status without a line end");
+    return true;
+}
+
 bool gflaser_feed_hold_cancels_arm (void)
 {
     if(!atomic_load(&arming))
@@ -631,9 +650,8 @@ unsigned gflaser_alarm3_count (void)
 /* A reset is asked for (the core's on_reset, from mc_reset: a ^X, an
  * overrun, a fault's reset, the termination's), and the core's alarm
  * report and its delay come before driverReset's disarm. FIRE is
- * severed here: the stream's armed flag and the fire gate first, so the
- * run-start relight cannot undo the lock, then the latch through the
- * stream's one writer. No report, no lamp: mc_reset can run inside a
+ * severed here: the stream's armed flag and the fire gate first, then
+ * the latch through the stream's one writer. No report, no lamp: mc_reset can run inside a
  * blocked write. driverReset's disarm closes the window and does the
  * rest. */
 static on_reset_ptr on_reset_chain;
@@ -866,7 +884,7 @@ static bool spindleConfig (spindle_ptrs_t *spindle);
 
 /* Put the model in force: the stream's rendering, and $35 as the floor
  * with the PWM mapping re-precomputed against it (spindleConfig derives
- * the floor, so boot, a sender's settings write and the arm all agree).
+ * the floor, so boot and the arm agree).
  * RAM only - the stored $35 is never written from here. */
 static void apply_model (dose_model_t m)
 {
@@ -877,6 +895,13 @@ static void apply_model (dose_model_t m)
         float min_ticks = gfio_conf_read_float(PULSE_MIN_KEY, PULSE_MIN_TICKS_DEFAULT);
         if(!(min_ticks >= 1.0f))
             min_ticks = PULSE_MIN_TICKS_DEFAULT;
+        /* Held under a ceiling before the cast: a float past the unsigned
+         * range has no value there (it can come out as 0, the analog
+         * model's period). The stream clamps both to its longest period. */
+        if(ticks > PULSE_TICKS_CEILING)
+            ticks = PULSE_TICKS_CEILING;
+        if(min_ticks > PULSE_TICKS_CEILING)
+            min_ticks = PULSE_TICKS_CEILING;
         gf_stream_laser_model((uint32_t)ticks, (uint32_t)min_ticks);
     } else
         gf_stream_laser_model(0, 0);
@@ -1257,6 +1282,10 @@ static bool arm_wait (unsigned sender_gen)
 
         button_lamp(Lamp_Press);
         report_message("press the button to start the laser job", Message_Info);
+        /* The state stays Idle through the wait (a hold state would put
+         * the wait in the core's suspend loop), so a sender shows no
+         * prompt of its own: the line is said again while it waits. */
+        double next_prompt = wall_s() + PRESS_PROMPT_REPEAT_S;
 
         /* The lid and the interlock loop are checked here explicitly:
          * the wait runs at Idle, where the door signal is hidden from
@@ -1272,6 +1301,10 @@ static bool arm_wait (unsigned sender_gen)
             if(arm_ended()) {
                 aborted = true;
                 break;
+            }
+            if(wall_s() >= next_prompt) {
+                next_prompt = wall_s() + PRESS_PROMPT_REPEAT_S;
+                report_message("press the button to start the laser job", Message_Info);
             }
             /* The consent belongs to the sender that asked for it: a
              * sender change during the wait ends the arm, so a press
@@ -1646,7 +1679,8 @@ static bool spindleConfig (spindle_ptrs_t *spindle)
 
     /* $35 is derived, never typed: the model's floor key is loaded here,
      * so boot reports the true floor, and a $35 written by a sender is
-     * overwritten the moment the core re-runs this config. The dose
+     * overwritten when this config runs again (the next arm, or an M102
+     * key reload); the core runs it once, at start. The dose
      * curve reloads on the same cadence. */
     settings.pwm_spindle.pwm_min_value = model_floor(cur_model);
     curve_load();

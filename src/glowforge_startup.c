@@ -140,6 +140,7 @@ void gfstartup_check (void)
             continue;
         fflog(LOG_WARNING, "startup line $N%u cleared, it held more than modal state: %s",
               (unsigned)n, line);
+        /* Erased, not skipped: skipping a stored line would need a core hook. */
         line[0] = '\0';
         settings_write_startup_line(n, line);
     }

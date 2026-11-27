@@ -97,7 +97,7 @@ static int level_from_conf(const char *path, const char *id)
     snprintf(kd, sizeof(kd), "log_%s_disk", id);
     snprintf(kr, sizeof(kr), "log_%s_remote", id);
     int ld = LOG_INFO, lr = -1, have_d = 0, have_r = 0;
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "re");
     if (f) {
         char line[512];
         while (fgets(line, sizeof(line), f)) {

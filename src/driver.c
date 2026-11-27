@@ -27,6 +27,7 @@
   SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -53,7 +54,9 @@
 #include "grbl_eeprom_extensions.h"
 #include "fflog.h"
 
+#include "grbl/gcode.h"
 #include "grbl/hal.h"
+#include "grbl/ngc_params.h"
 #include "grbl/nuts_bolts.h"
 #include "grbl/protocol.h"
 #include "grbl/report.h"
@@ -79,11 +82,6 @@ static bool exit_wait_over (void)
         exit_wait_until = now + 2.0;
     return now >= exit_wait_until;
 }
-
-/* Deferred hal.delay_ms callback (fired from the realtime hook; the core
- * itself only ever uses the blocking form, plugins may not). */
-static void (*volatile delay_callback)(void) = NULL;
-static volatile uint32_t delay_deadline_ms;
 
 /* The stream's producer and shipper both hold this against the protocol
  * thread on a uniprocessor, and both run SCHED_FIFO: priority inheritance
@@ -130,27 +128,20 @@ static uint64_t micros (void)
     return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
+/* hal.delay_ms: a blocking delay on the protocol thread. RX is polled, not
+ * interrupt-driven, so it keeps polling, or a wait would blind real-time
+ * commands for its whole span (serial_wait wakes early on traffic). The
+ * core and this driver pass no callback; one given runs when the delay
+ * ends. */
 static void driver_delay_ms (uint32_t ms, void (*callback)(void))
 {
-    if(ms > 0) {
-        if(callback) {
-            delay_deadline_ms = millis() + ms;
-            delay_callback = callback;
-        } else {
-            /* Blocking delay on the protocol thread. RX is polled, not
-             * interrupt-driven, so keep polling here or a G4/tool-change
-             * wait would blind real-time commands for its whole span
-             * (serial_wait wakes early on traffic). */
-            uint32_t until = millis() + ms;
-            while((int32_t)(until - millis()) > 0 && !sys.abort) {
-                serial_wait(1000);
-                serial_poll();
-            }
-        }
-    } else if(callback)
+    uint32_t until = millis() + ms;
+    while((int32_t)(until - millis()) > 0 && !sys.abort) {
+        serial_wait(1000);
+        serial_poll();
+    }
+    if(callback)
         callback();
-    else
-        delay_callback = NULL;   /* (0, NULL) cancels a pending callback */
 }
 
 /* --- stepper: thin, core-locked wrappers over the stream engine ---------- */
@@ -239,10 +230,11 @@ static void stepperEnable (axes_signals_t enable, bool hold)
 
 /* The machine has no limit or home switches. $H is dispatched by homing
  * mode (glowforge_homing.c): gfcloud runs the Glowforge web-service
- * homing session, switches falls through to the core cycle once the
- * planned physical switches exist - until then the limit signals are
- * stubbed and core homing stays disabled (boards/glowforge.h). Control
- * inputs come from the machine's switch device (glowforge_switches.c). */
+ * homing session, manual declares the spot the operator put the head in,
+ * and switches is refused, as no limit switch backend exists: the limit
+ * signals are stubbed and core homing stays disabled (boards/glowforge.h).
+ * Control inputs come from the machine's switch device
+ * (glowforge_switches.c). */
 
 static void limitsEnable (bool on, axes_signals_t homing_cycle)
 {
@@ -322,8 +314,46 @@ static on_settings_changed_ptr settings_changed_chain;
  * sees the values in force, in RAM only like $35. */
 static void apply_machine_pins (settings_t *settings)
 {
+    static bool pins_started;           /* the start's own pass says nothing */
     unsigned mode = gfio_xy_microsteps();
+    settings_t was = *settings;
     uint8_t held = gfio_apply_machine_pins(settings, mode, gf_stream_rate());
+
+    /* A write the pin put back answered ok: the sender is told, once per
+     * write, which setting is the machine's. */
+    if(pins_started) {
+        const char *pinned = NULL;
+        if(was.mode != settings->mode)
+            pinned = "$32";
+        else if(was.pwm_spindle.pwm_off_value != settings->pwm_spindle.pwm_off_value)
+            pinned = "$34";
+        else if(was.axis[X_AXIS].steps_per_mm != settings->axis[X_AXIS].steps_per_mm ||
+                was.axis[Y_AXIS].steps_per_mm != settings->axis[Y_AXIS].steps_per_mm)
+            pinned = "$100 and $101";
+        else if(was.axis[Z_AXIS].steps_per_mm != settings->axis[Z_AXIS].steps_per_mm)
+            pinned = "$102";
+        else if(was.homing.flags.value != settings->homing.flags.value)
+            pinned = "$22";
+        else if(was.flags.disable_laser_during_hold != settings->flags.disable_laser_during_hold ||
+                was.flags.restore_after_feed_hold != settings->flags.restore_after_feed_hold ||
+                was.flags.set_rpm_0_during_hold != settings->flags.set_rpm_0_during_hold)
+            pinned = "$63";
+        else if(was.homing.cycle[0].mask != settings->homing.cycle[0].mask ||
+                was.homing.cycle[1].mask != settings->homing.cycle[1].mask ||
+                was.homing.cycle[2].mask != settings->homing.cycle[2].mask)
+            pinned = "$44 to $46";
+        else if(was.tool_change.mode != settings->tool_change.mode)
+            pinned = "$341";
+        else if(was.coolant.on_delay != settings->coolant.on_delay)
+            pinned = "$673";
+        if(pinned) {
+            char msg[80];
+            snprintf(msg, sizeof(msg), "%s %s set by the machine here: the write did not take", pinned,
+                     strchr(pinned, ' ') ? "are" : "is");
+            report_message(msg, Message_Warning);
+        }
+    }
+    pins_started = true;
 
     for(uint_fast8_t axis = X_AXIS; axis <= Y_AXIS; axis++) {
         if(held & (1u << axis))
@@ -336,8 +366,9 @@ static void apply_machine_pins (settings_t *settings)
 /* A $110-$112 or $120-$122 write past its bound (gfio_motion_setting_refused)
  * is refused here, before the core stores it, with the core's setting
  * error and a line that names the bound; one inside it, and a read, are
- * the core's. A value that reaches the settings another way is held at
- * the bound by the dispatch above. */
+ * the core's. A value that reaches the settings another way (such as
+ * $0110= or $110.0005=, which the core stores as $110 and this list does
+ * not match) is held at the bound by the dispatch above, on every write. */
 static status_code_t motion_setting (unsigned id, char *args)
 {
     uint_fast8_t idx = 0;
@@ -381,6 +412,192 @@ static sys_commands_t motion_setting_commands = {
     .n_commands = sizeof(motion_setting_list) / sizeof(sys_command_t),
     .commands = motion_setting_list
 };
+
+/* A jog ($J=, the sender's and the controller port's) that would leave
+ * the bed after a home stops at its edge: X and Y, once homed and with
+ * their soft limits on, are held to the work envelope in the jog's own
+ * target before the core checks it, each only while the head stands
+ * inside the envelope on that axis. Inside is judged on the step grid:
+ * the head's step position does not pass the edge's. A clamped jog's
+ * target is the edge, which the planner rounds to a whole step, and a
+ * reset or a jog cancel then re-reads the position from the steps, a
+ * fraction of a step past the edge; that head is still inside. An axis
+ * the jog does not name keeps its target, the position the head stands
+ * at, so it never moves (one held at the edge from a fraction of a step
+ * past it is held to the step it stands on); a head that stands outside
+ * the envelope on an axis (left there by the bed check's open envelope)
+ * is left to the core's check, which refuses a jog that does not bring
+ * it back inside on that axis (error:15, no motion), a lens jog included.
+ * Z keeps the core's check, so a lens jog past its range is refused
+ * (error:15): one there is more likely a mistake than an intent. A
+ * program move past the bed still raises ALARM:2. The jog line runs as
+ * the core runs it (system.c jog), flagged so the check knows it is a
+ * jog's; the core plans a jog from the parser's position
+ * (gc_state.position, machine coordinates), so that is where the head
+ * stands. */
+static travel_limits_ptr check_travel_chain;
+static bool jog_line_runs;
+
+static bool jog_travel_limits (float *target, axes_signals_t axes, bool is_cartesian,
+                               work_envelope_t *envelope)
+{
+    if(jog_line_runs && is_cartesian) {
+        for(uint_fast8_t idx = X_AXIS; idx <= Y_AXIS; idx++) {
+            float at = gc_state.position[idx], spm = settings.axis[idx].steps_per_mm;
+            if((axes.mask & sys.homed.mask & bit(idx)) &&
+               lroundf(at * spm) >= lroundf(envelope->min.values[idx] * spm) &&
+               lroundf(at * spm) <= lroundf(envelope->max.values[idx] * spm)) {
+                if(target[idx] > envelope->max.values[idx])
+                    target[idx] = envelope->max.values[idx];
+                else if(target[idx] < envelope->min.values[idx])
+                    target[idx] = envelope->min.values[idx];
+            }
+        }
+    }
+
+    return check_travel_chain(target, axes, is_cartesian, envelope);
+}
+
+static status_code_t jog_line (sys_state_t state, char *args)
+{
+    if(!(state == STATE_IDLE || (state & (STATE_JOG|STATE_TOOL_CHANGE))))
+         return Status_IdleError;
+    if(args == NULL)
+        return Status_InvalidStatement;
+
+    *(--args) = '=';
+    args -= 2;
+    jog_line_runs = true;
+    status_code_t status = gc_execute_block(args);
+    jog_line_runs = false;
+
+    return status;
+}
+
+/* $RST=$ (the defaults) and $RST=* (everything) restore the power
+ * settings ($30, $31, $33, $35 and $36) with the rest of the core's
+ * settings, as a $ write of each would: they are refused while the armed
+ * window is open, as power_setting_write (below) refuses those writes,
+ * with the same error and a line that names the form. $RST=& restores the
+ * plugins' settings and $RST=# the offsets, neither of which scales the
+ * power. A bare $RST names no form, and the core's command reads one it
+ * was not given: it answers error:3 here, in every state. Every other
+ * case is the core's: its command runs after this one answers
+ * Status_Unhandled. */
+static status_code_t settings_restore_cmd (sys_state_t state, char *args)
+{
+    (void)state;
+
+    if(args == NULL)
+        return Status_InvalidStatement;
+
+    /* The core reads the form from the first character alone. */
+    if((args[0] == '$' || args[0] == '*') && gflaser_armed()) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "$RST=%c is not run while the laser's window is open: "
+                 "run it after the job", args[0]);
+        report_message(msg, Message_Warning);
+        return Status_IdleError;
+    }
+
+    return Status_Unhandled;
+}
+
+/* Tried ahead of the core's own commands (system_register_commands puts a
+ * list first); help text stays the core's. */
+static const sys_command_t driver_command_list[] = {
+    { "J", jog_line, {}, { .str = NULL } },
+    { "RST", settings_restore_cmd, { .allow_blocking = On }, { .str = NULL } }
+};
+
+static sys_commands_t driver_commands = {
+    .n_commands = sizeof(driver_command_list) / sizeof(sys_command_t),
+    .commands = driver_command_list
+};
+
+/* G65 P1 reads a setting, and with an S word writes it: at parse time, in
+ * any state but Alarm, E-stop and a jog, a hold and check mode included,
+ * with no $ command pass. A job line could lower $30 before its cuts and
+ * multiply their power, or change $130-$132 and clear that axis's homed
+ * bit. The write is refused here, in every state; the read stays the
+ * core's. A setting is written with a $ line, at Idle. */
+static on_macro_execute_ptr macro_execute_chain;
+
+static status_code_t macro_execute (macro_id_t macro, line_number_t line_number,
+                                    parameter_words_t args, uint32_t repeats)
+{
+    if(macro == G65Macro_GetSetting && args.s) {
+        report_message("G65 P1 does not write settings here: use a $ line", Message_Warning);
+        return Status_GcodeUnsupportedCommand;
+    }
+
+    return macro_execute_chain(macro, line_number, args, repeats);
+}
+
+/* The power settings: $30 and $31 scale every S word to a power, $36 is
+ * its ceiling, $35 its floor and $33 the PWM clock; the spindle's power
+ * mapping reads all five when it is computed (spindleConfig, at the arm
+ * and at an M102 key reload). The core takes a $ write at Idle, and a job
+ * is at Idle at every sync point (a G4 P0, an M-code barrier): a job file
+ * could lower $30 or raise $36 there, and an M102 behind the write would
+ * put it in force for every later cut under the press the job already
+ * has. A write of any of the five is refused, with the core's not-Idle
+ * error and a line that names it, while the armed window is open (an
+ * arm's wait runs inside the job's own line, where no $ line runs). $34
+ * is pinned (glowforge_io.h). A read, and a write with no window, are the
+ * core's. The id is read as the core reads it when it stores a setting
+ * (system_execute_line): read_float, a whole number by isintf (within
+ * 0.001 above one), then the id truncated, with no look at what follows
+ * the number. So $030=, $30.0=, $30.0005= and $30x= are all $30 here as
+ * they are there. */
+static on_unknown_sys_command_ptr unknown_sys_command_chain;
+
+static status_code_t power_setting_write (sys_state_t state, char *line)
+{
+    uint_fast8_t idx = 0;
+    float id;
+
+    if(strchr(line, '=') && gflaser_armed() &&
+       read_float(line, &idx, &id) && id >= 0.0f && isintf(id)) {
+        switch((setting_id_t)id) {
+            case Setting_RpmMax:
+            case Setting_RpmMin:
+            case Setting_PWMFreq:
+            case Setting_PWMMinValue:
+            case Setting_PWMMaxValue: {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "$%d is not written while the laser's window is open: "
+                         "write it after the job", (int)id);
+                report_message(msg, Message_Warning);
+                return Status_IdleError;
+            }
+            default:
+                break;
+        }
+    }
+
+    return unknown_sys_command_chain ? unknown_sys_command_chain(state, line) : Status_Unhandled;
+}
+
+/* The core installs its own macro handler at its first gc_init, after
+ * driver_init, and calls this hook at the end of every gc_init: the
+ * wrapper goes in once, ahead of the core's handler. */
+static on_parser_init_ptr parser_init_chain;
+
+static void onParserInit (parser_state_t *gc_state)
+{
+    if(macro_execute_chain == NULL && grbl.on_macro_execute != NULL) {
+        macro_execute_chain = grbl.on_macro_execute;
+        grbl.on_macro_execute = macro_execute;
+    }
+    if(grbl.check_travel_limits != jog_travel_limits && grbl.check_travel_limits != NULL) {
+        check_travel_chain = grbl.check_travel_limits;
+        grbl.check_travel_limits = jog_travel_limits;
+    }
+
+    if(parser_init_chain)
+        parser_init_chain(gc_state);
+}
 
 static void onSettingsChanged (settings_t *settings, settings_changed_flags_t changed)
 {
@@ -560,16 +777,18 @@ static void glowforge_process_realtime (uint_fast16_t state)
         gfhome_startup_reference();
     }
 
-    if(delay_callback && (int32_t)(millis() - delay_deadline_ms) >= 0) {
-        void (*cb)(void) = delay_callback;
-        delay_callback = NULL;
-        cb();
-    }
-
     if(gf_stream_fault_take()) {
+        /* The sender is told why, and that the reference went, before the
+         * alarm: ALARM:17 alone is unknown to a Grbl 1.1 sender, and its
+         * stock recovery would unlock an unreferenced machine. */
+        const char *cause = gf_stream_fault_cause();
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Stream fault: %s. Home before the coordinates are trusted.",
+                 cause ? cause : "see the controller log");
         fflog(LOG_ERR, "gfstream: stream fault - raising alarm, re-home required");
         gflaser_disarm();
         gfhome_invalidate();
+        report_message(msg, Message_Warning);
         system_raise_alarm(Alarm_MotorFault);
     }
 
@@ -601,8 +820,10 @@ static void glowforge_process_realtime (uint_fast16_t state)
     /* The sender overran the RX ring: lines are missing from the job,
      * so the job stops the way an incoming ^X stops it (the latch
      * relocked, the kernel's ramp, the position read back, alarm), never
-     * runs on with a hole in it, and the sender is told why. */
-    if(serial_rx_overflow_take()) {
+     * runs on with a hole in it, and the sender is told why. Inside an
+     * arm's wait the overrun is the arm's refusal, with its own words
+     * (gflaser_overrun_cancels_arm). */
+    if(serial_rx_overflow_take() && !gflaser_overrun_cancels_arm()) {
         fflog(LOG_ERR, "serial: RX overrun - the sender ignored flow control; job aborted");
         report_message("RX overrun: the sender ignored flow control (Bf:); job aborted",
                        Message_Warning);
@@ -637,8 +858,7 @@ static void glowforge_process_realtime (uint_fast16_t state)
     }
 
     /* serial_wait blocks on the serial fds, waking instantly on traffic,
-     * so the idle tick can be coarse without adding input latency. A
-     * pending delay callback keeps a 1 ms tick for its deadline; states
+     * so the idle tick can be coarse without adding input latency. States
      * that are actively producing motion segments keep the tight pace
      * for the stream feeder's sake, while idle, alarm and parked
      * wait-for-operator states take the coarse pace. The wait comes
@@ -646,7 +866,7 @@ static void glowforge_process_realtime (uint_fast16_t state)
      * core then acts on them in the protocol pass that follows this hook
      * (a '?' answers in the next pass, not after another tick). */
     bool coarse = state == STATE_IDLE || state == STATE_ALARM || motion_parked(state);
-    serial_wait(coarse ? (delay_callback ? 1000 : 10000) : 200);
+    serial_wait(coarse ? 10000 : 200);
 
     serial_poll();
 
@@ -678,6 +898,7 @@ bool driver_init (void)
     gfrelease_init();
     gfstartup_init();
     system_register_commands(&motion_setting_commands);
+    system_register_commands(&driver_commands);
     gflaser_init();
     gfmcode_init();             /* after gflaser_init: M102 stays the laser's */
     gftray_init();              /* M103, and the mode the marker persisted */
@@ -695,6 +916,12 @@ bool driver_init (void)
     hal.delay_ms = driver_delay_ms;
     settings_changed_chain = grbl.on_settings_changed;
     grbl.on_settings_changed = onSettingsChanged;
+
+    parser_init_chain = grbl.on_parser_init;
+    grbl.on_parser_init = onParserInit;
+
+    unknown_sys_command_chain = grbl.on_unknown_sys_command;
+    grbl.on_unknown_sys_command = power_setting_write;
 
     driver_reset_chain = hal.driver_reset;
     hal.driver_reset = driverReset;

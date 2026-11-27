@@ -44,8 +44,9 @@ done
 ```
 
 `GFSINK_STALL_MS` and `GFSINK_WRITE_STALL_MS` starve the producer or hold the
-sink's write once for the stream harness, and `GFSINK_LATCH_LOG` records every
-latch write for its rules.
+sink's write once for the stream harness, `GFSINK_DRAIN_MS` gives the null sink
+a kernel that drains (the M-code harness judges its wait), and
+`GFSINK_LATCH_LOG` records every latch write for its rules.
 
 The board binary is a cross-build:
 `forgefirm/scripts/bench/build-glowforge.sh`.

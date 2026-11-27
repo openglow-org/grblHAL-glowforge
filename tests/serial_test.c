@@ -20,13 +20,28 @@
   passing while the ring is full, and the overrun is reported once
   through serial_rx_overflow_take() so the driver can abort the job.
 
+  Over TCP a telnet client's option negotiation and a ^F reach neither
+  the core nor the line, a subnegotiation with no end is dropped for 64
+  bytes, and a new client starts outside the last one's negotiation; on
+  stdio a ^F asks for the exit. A $ command's
+  error is not held once answered; a G-code line's is. A reset during a
+  blocked write leaves no block behind. Every descriptor the driver's
+  sources open (fopen, open, socket, accept4) is close-on-exec, and no
+  source writes the process environment (setenv, putenv: the homing
+  runner's is built for it), read from the sources. Port mode leaves
+  stdin's flags alone.
+
   The RX cases push bytes into rx_byte() the way rx_poll() does and read
   them back through the stream's read function. The TX cases run the
   pump: a sender that connects to the listening socket is welcomed with
   the banner (from a top-level poll, never from inside a blocked write),
   a settings dump queues in the ring without waiting on the sender, a
   sender that pauses under a second keeps its connection, and one that
-  pauses longer is dropped with the ring flushed.
+  pauses longer is dropped with the ring flushed. A write from inside the
+  realtime hook, where the core's blocking callback polls nothing, drains
+  the ring itself: a sender that reads is never dropped. A line the
+  controller port injects runs clear of the sender's held error, which the
+  sender has back after it.
 
   A second sender: the link of each is kept alive (probes after 5 s of
   silence, 2 s apart, three unanswered, and 11 s for answers outstanding
@@ -75,6 +90,7 @@
   getenv reads one. The test reads the sources from DRIVER_SRC, which
   CMakeLists.txt sets.
 */
+#include <ctype.h>
 #include <dirent.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -114,7 +130,8 @@ bool protocol_enqueue_realtime_command(uint8_t c)
     return false;
 }
 
-void driver_request_exit(void) {}
+static int exit_requests;           /* driver_request_exit() calls */
+void driver_request_exit(void) { exit_requests++; }
 uint8_t platform_poll_stdin(void) { return 0; }
 bool gflaser_resume_gate(void) { return false; }   /* no held laser job here */
 static int input_polls;                             /* gflaser_input_poll() calls */
@@ -135,6 +152,8 @@ static bool arm_waiting;                            /* the first arm waits */
 bool gflaser_feed_hold_cancels_arm(void) { if(arm_waiting) hold_cancels++; return arm_waiting; }
 static int operator_holds;                          /* gflaser_operator_hold(): a hold byte the core took, before its next pass */
 void gflaser_operator_hold(void) { operator_holds++; }
+static bool cancel_running;                         /* gfsw_cancel_running(): the lid cancel runs */
+bool gfsw_cancel_running(void) { return cancel_running; }
 
 /* --- driver source under test ---------------------------------------- */
 #include "../src/serial.c"
@@ -178,15 +197,20 @@ static double now_s(void)
     return (double)t.tv_sec + t.tv_nsec / 1e9;
 }
 
+static bool cb_reset;                   /* the blocking callback reports a reset */
+static bool cb_no_poll;                 /* the callback runs no poll: a write from inside the hook */
 static bool blocking_cb(void)
 {
+    if(cb_reset)
+        return false;
     if(cb_calls++ == 0)
         blocked_at = now_s();
     if(peer_reads && now_s() - blocked_at >= peer_after_s) {
         char buf[512];
         (void)!read(peer_rd, buf, sizeof(buf));
     }
-    serial_poll();
+    if(!cb_no_poll)
+        serial_poll();
     struct timespec ts = { 0, 1000000 };
     nanosleep(&ts, NULL);
     return true;
@@ -293,6 +317,22 @@ static bool loopback_text(const char *text)
 static status_code_t fake_status(status_code_t status) { return status; }
 static int status_seen;                 /* statuses that went on to the sender */
 static status_code_t count_status(status_code_t status) { status_seen++; return status; }
+static status_code_t last_status;       /* the last status that went on */
+static status_code_t keep_status(status_code_t status) { status_seen++; last_status = status; return status; }
+
+/* How many times `what` stands in the transmit ring's unsent bytes. */
+static int tx_count(const char *what)
+{
+    char buf[TX_BUFFER_SIZE + 1];
+    size_t n = 0;
+    for(uint_fast16_t p = txbuffer.tail; p != txbuffer.head; p = (p + 1) & (TX_BUFFER_SIZE - 1))
+        buf[n++] = (char)txbuffer.data[p];
+    buf[n] = '\0';
+    int count = 0;
+    for(const char *s = buf; (s = strstr(s, what)) != NULL; s++)
+        count++;
+    return count;
+}
 
 /* Bytes serialPutC accepted; a drop ends the count. */
 static int put_bytes(int n)
@@ -395,6 +435,82 @@ static char *env_slurp(const char *path)
     return text;
 }
 
+/* The source with its comments blanked, string and character literals
+   kept (a URL's // is no comment). In place. */
+static void strip_comments(char *t)
+{
+    for(char *p = t; *p; p++) {
+        if(*p == '"' || *p == '\'') {
+            char q = *p;
+            for(p++; *p && *p != q; p++)
+                if(*p == '\\' && p[1])
+                    p++;
+            if(!*p)
+                return;
+        } else if(p[0] == '/' && p[1] == '*') {
+            for(; *p && !(p[0] == '*' && p[1] == '/'); p++)
+                *p = ' ';
+            if(!*p)
+                return;
+            p[0] = p[1] = ' ';
+            p++;
+        } else if(p[0] == '/' && p[1] == '/') {
+            for(; *p && *p != '\n'; p++)
+                *p = ' ';
+            if(!*p)
+                return;
+        }
+    }
+}
+
+/* Calls of `word` (a whole identifier) in comment-free text whose
+   argument list lacks `need`, printed with the file's name. For fopen the
+   need is an 'e' in the mode, its last string literal. */
+static int cloexec_misses(const char *name, const char *text, const char *word, const char *need)
+{
+    int misses = 0;
+    size_t wl = strlen(word);
+    for(const char *p = strstr(text, word); p; p = strstr(p + 1, word)) {
+        if((p > text && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) || p[wl] != '(')
+            continue;
+        const char *a = p + wl + 1, *e = a;
+        for(int depth = 1; *e && depth; e++)
+            depth += *e == '(' ? 1 : *e == ')' ? -1 : 0;
+        char args[256];
+        size_t n = (size_t)(e - a) < sizeof(args) ? (size_t)(e - a) : sizeof(args) - 1;
+        memcpy(args, a, n);
+        args[n] = '\0';
+        bool ok;
+        if(need == NULL) {
+            char *q2 = strrchr(args, '"'), *q1 = q2;
+            while(q1 && q1 > args && q1[-1] != '"')
+                q1--;
+            ok = q2 && q1 && q1 > args && memchr(q1, 'e', (size_t)(q2 - q1)) != NULL;
+        } else
+            ok = strstr(args, need) != NULL;
+        if(!ok) {
+            printf("  %s: %s(%s) is not close-on-exec\n", name, word, args);
+            misses++;
+        }
+    }
+    return misses;
+}
+
+/* Calls of `word` (a whole identifier followed by its parenthesis) in
+   comment-free text, each printed with the file's name. */
+static int calls_of(const char *name, const char *text, const char *word)
+{
+    int n = 0;
+    size_t wl = strlen(word);
+    for(const char *p = strstr(text, word); p; p = strstr(p + 1, word)) {
+        if((p > text && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) || p[wl] != '(')
+            continue;
+        printf("  %s: calls %s\n", name, word);
+        n++;
+    }
+    return n;
+}
+
 /* Every call of `word` in text: a quoted name joins set, an argument that
    an entry of `own` begins is the notice's own loop or the gate's own
    code, counted in the entry's hits, and any other argument is a read
@@ -474,7 +590,8 @@ void fflog(int prio, const char *fmt, ...)
 }
 bool set_eeprom_name(const char *name) { (void)name; return true; }
 void eeprom_close(void) {}
-void platform_init(void) {}
+static int platform_inits;          /* platform_init() calls: stdin made the stream */
+void platform_init(void) { platform_inits++; }
 int grbl_enter(void) { return 0; }
 
 #define main controller_main
@@ -549,6 +666,32 @@ int main(void)
     CHECK(n == 1 && bad == 0 && strcmp(got[0], "G1 X5 (\xc5)") == 0,
           "and the line it rode arrives without it");
 
+    /* Over TCP a telnet client's negotiation (DO SGA, WILL TTYPE, WILL
+       LFLOW, a subnegotiation) and a ^F reach neither the core nor the
+       line; on stdio a ^F asks for the exit. */
+    serialRxFlush();
+    int rt0 = realtime_seen;
+    serial_set_listen_fd(1000);
+    push("\xff\xfd\x03" "\xff\xfb\x18" "\xff\xfb\x21" "\xff\xfa\x18\x01\xff\xf0" "G0 X0\n" "\x06");
+    n = drain(got, 200, &bad, "G0 X0", "");
+    CHECK(n == 1 && bad == 0 && realtime_seen == rt0 && exit_requests == 0,
+          "over TCP a telnet client's negotiation and a ^F never reach the core");
+    /* A subnegotiation with no IAC SE ends after 64 bytes: those are
+       dropped, and the byte after them is the line's first. */
+    {
+        char sb[2 + 64 + 7];
+        memcpy(sb, "\xff\xfa", 2);
+        memset(sb + 2, 'A', 64);
+        memcpy(sb + 66, "G0 X0\n", 7);
+        push(sb);
+        n = drain(got, 200, &bad, "G0 X0", "");
+        CHECK(n == 1 && bad == 0 && realtime_seen == rt0,
+              "a subnegotiation with no end is dropped for exactly 64 bytes");
+    }
+    serial_set_listen_fd(-1);
+    push("\x06");
+    CHECK(exit_requests == 1, "on stdio a ^F asks for the exit");
+
     /* --- the banner on a connect --------------------------------------- */
     printf("The welcome banner on a connect:\n");
     serialRxFlush();                                /* no sender bytes left from the cases above */
@@ -558,11 +701,17 @@ int main(void)
     int lfd = listen_loopback(&port);
     CHECK(lfd >= 0, "a listening socket on the loopback");
     serial_set_listen_fd(lfd);
+    push("\xff\xfa");                               /* a negotiation left open by the last client */
 
     int sender = connect_loopback(port);
     CHECK(sender >= 0, "a sender connects");
     serial_poll();                                  /* accept, welcome, drain */
     (void)received(sender, 500);                    /* its banner */
+    {
+        int rt1 = realtime_seen;
+        push("?");
+        CHECK(realtime_seen == rt1 + 1, "a new client's bytes start outside the last client's negotiation");
+    }
     {
         int ka = 0, idle = 0, intvl = 0, cnt = 0, user = 0;
         socklen_t kl = sizeof(ka);
@@ -754,6 +903,85 @@ int main(void)
     serialRxFlush();
     CHECK(!serial_sender_line_open(), "a flush closes a line that will get no status");
 
+    /* The core holds a line's error against the next G-code line. A $
+       command's is not held once answered (a refused jog does not fail
+       the next job's first line); a G-code line's is. */
+    push("$J=G91 X999 F100\n");
+    while(serialGetC() != SERIAL_NO_DATA)
+        ;
+    gc_state.last_error = Status_TravelExceeded;    /* the core records it, then reports it */
+    inject_status_message(Status_TravelExceeded);
+    CHECK(gc_state.last_error == Status_OK, "a $ command's error is not held once answered");
+    push("G1 X5000\n");
+    while(serialGetC() != SERIAL_NO_DATA)
+        ;
+    gc_state.last_error = Status_TravelExceeded;
+    inject_status_message(Status_TravelExceeded);
+    CHECK(gc_state.last_error == Status_TravelExceeded, "a G-code line's error stays held");
+
+    /* A line the controller port injects runs clear of the sender's held
+       error (the core would refuse it), and the sender has it back after. */
+    serialRxFlush();
+    CHECK(serial_inject_line("M103 P1"), "a port line is injected under a held error");
+    (void)serialGetC();
+    CHECK(gc_state.last_error == Status_OK, "the injected line runs clear of the sender's held error");
+    while(serialGetC() != SERIAL_NO_DATA)
+        ;
+    inject_status_message(Status_OK);
+    CHECK(gc_state.last_error == Status_TravelExceeded, "and the sender's error is held again after it");
+    gc_state.last_error = Status_OK;
+
+    /* While the lid cancel runs a sender line is refused: the core reads
+       none of its bytes, it gets error:9 at its end of line (the second
+       half of a CR LF pair with it), and the first of the cancel says
+       why; an empty line passes. After the cancel a line reaches the core. */
+    {
+        status_message_ptr status_was = grbl.report.status_message;
+        grbl.report.status_message = inject_status_message;
+        status_message_chain = keep_status;
+        serialRxFlush();
+        txbuffer.tail = txbuffer.head;
+        cancel_running = true;
+        status_seen = 0;
+        last_status = Status_OK;
+        push("G0 X10\r\n$X\n\n");
+        int reached = 0, eols = 0;
+        int16_t rc;
+        while((rc = serialGetC()) != SERIAL_NO_DATA) {
+            reached++;
+            eols += rc == '\n';
+        }
+        CHECK(reached == 1 && eols == 1 && status_seen == 2 && last_status == Status_SystemGClock &&
+              !serial_sender_line_open(),
+              "inside the lid cancel two sender lines are refused with error:9 each, and the empty line passes");
+        CHECK(tx_count("[MSG:") == 1, "the first refusal of the cancel says why, once");
+        cancel_running = false;
+        push("G0 X10\n");
+        CHECK(serialGetC() == 'G', "after the cancel a sender line reaches the core");
+        while(serialGetC() != SERIAL_NO_DATA)
+            ;
+        cancel_running = true;
+        push("G0 X20\n");
+        while(serialGetC() != SERIAL_NO_DATA)
+            ;
+        CHECK(tx_count("[MSG:") == 2, "the next cancel's first refusal says why again");
+        /* A cancel byte (the ring holds one only behind a flush) goes on to
+           the core, and so does a line the controller port injects. */
+        serialRxCancel();
+        CHECK(serialGetC() == ASCII_CAN, "inside the lid cancel a cancel byte reaches the core");
+        serialRxFlush();
+        CHECK(serial_inject_line("$J=G91X1F600") && serialGetC() == '$',
+              "inside the lid cancel a line the controller port injects reaches the core");
+        while(serialGetC() != SERIAL_NO_DATA)
+            ;
+        inject_status_message(Status_OK);
+        cancel_running = false;
+        serialRxFlush();
+        txbuffer.tail = txbuffer.head;
+        grbl.report.status_message = status_was;
+        status_message_chain = fake_status;
+    }
+
     /* --- a sender that goes takes what it had under way ----------------- */
     printf("A sender that goes takes its partial line, its jog, its cycle and its line's status:\n");
     {
@@ -928,6 +1156,42 @@ int main(void)
     CHECK(serialTxCount() == 1, "the ring is flushed with the drop; only the byte that waited remains");
     close(pfd[0]);
 
+    /* A reset during a blocked write ends the write and leaves no block
+       behind: the next sender is welcomed. The sender has stopped reading
+       (a second pipe, full). */
+    CHECK(pipe2(pfd, O_NONBLOCK | O_CLOEXEC) == 0 && fcntl(pfd[1], F_SETPIPE_SZ, 4096) >= 0,
+          "a second pipe stands in for the sender");
+    {
+        char fill[4096];
+        memset(fill, 'f', sizeof(fill));
+        while(write(pfd[1], fill, sizeof(fill)) > 0)
+            ;
+    }
+    peer_rd = pfd[0];
+    client_fd = pfd[1];
+    txbuffer.tail = (txbuffer.head + 1) & (TX_BUFFER_SIZE - 1);    /* the ring full */
+    cb_reset = true;
+    CHECK(!serialPutC('x') && !tx_blocked, "a reset during a blocked write leaves no block behind");
+    cb_reset = false;
+    txbuffer.head = txbuffer.tail = 0;
+
+    /* A write made from inside the realtime hook, where the core's
+       blocking callback runs no poll: a sender that reads keeps its
+       connection and every byte. */
+    cb_calls = 0;
+    cb_no_poll = true;
+    peer_reads = true;
+    peer_after_s = 0.1;
+    accepted = put_bytes(TX_BUFFER_SIZE + 200);
+    CHECK(accepted == TX_BUFFER_SIZE + 200 && client_fd == pfd[1],
+          "a write from inside the hook to a sender that reads drops nothing");
+    cb_no_poll = false;
+    peer_reads = false;
+    close(pfd[0]);
+    close(pfd[1]);
+    client_fd = -1;
+    txbuffer.head = txbuffer.tail = 0;
+
     /* --- the -b listen address ------------------------------------------- */
     printf("The -b listen address: an IPv6 literal as written, an IPv4 literal v4-mapped, a host name and a "
            "short dotted form refused:\n");
@@ -943,6 +1207,38 @@ int main(void)
           "a host name is refused: the option takes a literal, never a name");
     CHECK(bind_addr_parse("1.2.3", &bound) == -1,
           "a short dotted form is refused: an IPv4 literal is the dotted quad");
+
+    /* --- close-on-exec ---------------------------------------------------- */
+    printf("Every descriptor the driver opens is close-on-exec (the homing runner is forked):\n");
+    {
+        int misses = 0, files = 0, env_writes = 0;
+        DIR *dir = opendir(DRIVER_SRC);
+        struct dirent *e;
+        while(dir && (e = readdir(dir)) != NULL) {
+            size_t l = strlen(e->d_name);
+            if(l < 3 || e->d_name[l - 2] != '.' || e->d_name[l - 1] != 'c')
+                continue;
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/%s", DRIVER_SRC, e->d_name);
+            char *text = env_slurp(path);
+            if(!text)
+                continue;
+            files++;
+            strip_comments(text);
+            misses += cloexec_misses(e->d_name, text, "fopen", NULL);
+            misses += cloexec_misses(e->d_name, text, "open", "O_CLOEXEC");
+            misses += cloexec_misses(e->d_name, text, "socket", "SOCK_CLOEXEC");
+            misses += cloexec_misses(e->d_name, text, "accept4", "SOCK_CLOEXEC");
+            env_writes += calls_of(e->d_name, text, "setenv") + calls_of(e->d_name, text, "putenv");
+            free(text);
+        }
+        if(dir)
+            closedir(dir);
+        CHECK(files > 10 && misses == 0, "every fopen, open, socket and accept4 in the driver is close-on-exec");
+        /* The homing runner's environment is built for it: the process's
+           own is never written, while other threads read it (fflog). */
+        CHECK(env_writes == 0, "no driver source writes the process environment (setenv, putenv)");
+    }
 
     /* --- the start notice's lists ---------------------------------------- */
     printf("The start notice's lists of environment overrides and test hooks, held to the sources:\n");
@@ -1025,20 +1321,20 @@ int main(void)
             unsetenv(hooks[i]);
         unsetenv("GFSINK");                                        /* a null-sink run */
         setenv("FFLOG_CONF", "/nonexistent/forgefirm.conf", 1);    /* the list's first */
-        setenv("GFSINK_LEAD_MS", "5", 1);
-        setenv("GF_VERDICT_FILE", "/nonexistent/verdict.json", 1); /* the test hooks' last */
+        setenv("GFSINK_WRITE_STALL_MS", "5", 1);                   /* and its last */
+        setenv("GFSINK_RATE", "28160", 1);                         /* the test hooks' last */
         notices = 0;
         controller_main(1, args);
         CHECK(notices == 1 &&
-              !strcmp(notice, NOTICE " FFLOG_CONF GFSINK_LEAD_MS GF_VERDICT_FILE"),
+              !strcmp(notice, NOTICE " FFLOG_CONF GFSINK_WRITE_STALL_MS GFSINK_RATE"),
               "the controller logs one notice naming the overrides that are set, and no value");
         /* With GFSINK set, as on a machine, the controller honors no test
-           hook: GF_STATE_DIR and GF_VERDICT_FILE are set, and not in force. */
+           hook: GF_STATE_DIR and GFSINK_RATE are set, and not in force. */
         setenv("GFSINK", "/dev/glowforge", 1);
         setenv("GF_STATE_DIR", "/nonexistent/state", 1);
         notices = 0;
         controller_main(1, args);
-        CHECK(notices == 1 && !strcmp(notice, NOTICE " FFLOG_CONF GFSINK_LEAD_MS"),
+        CHECK(notices == 1 && !strcmp(notice, NOTICE " FFLOG_CONF GFSINK_WRITE_STALL_MS"),
               "with GFSINK set, the notice names no test hook: the controller honors none");
         unsetenv("GFSINK");
         for(size_t i = 0; i < sizeof(ENV_OVERRIDES) / sizeof(*ENV_OVERRIDES); i++)
@@ -1048,6 +1344,14 @@ int main(void)
         notices = 0;
         controller_main(1, args);
         CHECK(notices == 0, "with none set, it logs no notice");
+
+        /* Stdin is set up as the stream in stdio mode only: port mode
+           never reads it, and leaves its flags alone. */
+        char opt_p[] = "-p", port_arg[] = "23523", opt_b[] = "-b", addr[] = "127.0.0.1";
+        char *port_args[] = { prog, opt_p, port_arg, opt_b, addr, NULL };
+        int inits = platform_inits;
+        controller_main(5, port_args);
+        CHECK(platform_inits == inits, "port mode leaves stdin alone");
     }
 
     printf(failures ? "FAIL: %d check(s) failed\n"

@@ -75,6 +75,7 @@
 #include "grbl/system.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
@@ -95,8 +96,23 @@
  * so anchor + counters = machine position from then on. Removed
  * whenever the reference stops being trustworthy: controller start, a
  * homing session starting (the runner moves the machine and clears the
- * counters), or a stream fault. */
-#define HOMED_ANCHOR      "/run/grblhal.homed"
+ * counters), or a stream fault. In a null-sink run GF_STATE_DIR, the
+ * state files' test hook, moves it into that directory with them. */
+#define HOMED_ANCHOR_PATH "/run/grblhal.homed"
+
+static const char *homed_anchor (void)
+{
+    static char path[160];
+    if(path[0] == '\0') {
+        const char *dir = gfio_test_hook("GF_STATE_DIR");
+        if(dir && *dir)
+            snprintf(path, sizeof(path), "%s/grblhal.homed", dir);
+        else
+            snprintf(path, sizeof(path), "%s", HOMED_ANCHOR_PATH);
+    }
+    return path;
+}
+#define HOMED_ANCHOR homed_anchor()
 
 /* The "key = value" config parser lives in glowforge_io (shared with
  * the cooling tunables); these are kept as local names only. */
@@ -209,7 +225,7 @@ void gfhome_startup_reference (void)
     char path[160], buf[64];
     snprintf(path, sizeof(path), "%s/lens.home",
              dir && *dir ? dir : "/run/forgefirm");
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "re");
     if(f == NULL)
         return;
     char *line = fgets(buf, sizeof(buf), f);
@@ -305,7 +321,7 @@ void gfhome_z_hold_poll (uint_fast16_t state)
  * takes only the three coordinates sees what it always saw. */
 static void anchor_write (const float *home, uint8_t axes, const char *source)
 {
-    FILE *f = fopen(HOMED_ANCHOR, "w");
+    FILE *f = fopen(HOMED_ANCHOR, "we");
     if(f) {
         fprintf(f, "%.3f %.3f %.3f %u %s\n",
                 home[X_AXIS], home[Y_AXIS], home[Z_AXIS], axes, source);
@@ -445,6 +461,37 @@ bool gfhome_wait_kernel_idle (uint32_t timeout_ms)
     return true;
 }
 
+extern char **environ;
+
+/* The runner's environment: this process's, less any copy of the names it
+ * hands over, with the given NAME=value entries in front (NULL ones left
+ * out). One allocation the caller frees; NULL when it cannot be made. */
+static char **runner_env (char *a, char *b, char *c)
+{
+    char *given[] = { a, b, c };
+    size_t n = 0;
+    while(environ[n])
+        n++;
+    char **envp = calloc(n + 4, sizeof(char *));
+    if(envp == NULL)
+        return NULL;
+    size_t k = 0;
+    for(int g = 0; g < 3; g++)
+        if(given[g])
+            envp[k++] = given[g];
+    for(size_t i = 0; i < n; i++) {
+        bool handed = false;
+        for(int g = 0; g < 3 && !handed; g++) {
+            const char *eq = given[g] ? strchr(given[g], '=') : NULL;
+            handed = eq && !strncmp(environ[i], given[g], (size_t)(eq - given[g]) + 1);
+        }
+        if(!handed)
+            envp[k++] = environ[i];
+    }
+    envp[k] = NULL;
+    return envp;
+}
+
 static status_code_t gfcloud_home (sys_state_t entry_state)
 {
     char cmd[256];
@@ -488,14 +535,14 @@ static status_code_t gfcloud_home (sys_state_t entry_state)
     /* Hand the runner its share of the budget as a time on the monotonic
      * clock it shares with this process (GFHOME_DEADLINE, seconds), so the
      * runner's own start-up counts against it and it gives up before the
-     * SIGTERM below. Set pre-fork (env calls are not async-signal-safe in
-     * the child); every getenv user runs on this thread. */
+     * SIGTERM below. The runner's environment is built here, before the
+     * fork (the child calls only async-signal-safe functions), and this
+     * process's own is never written: other threads read it (fflog). */
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    char runner_deadline[32];
-    snprintf(runner_deadline, sizeof(runner_deadline), "%.3f",
+    char deadline_kv[48];
+    snprintf(deadline_kv, sizeof(deadline_kv), "GFHOME_DEADLINE=%.3f",
              (double)ts.tv_sec + (double)ts.tv_nsec / 1e9 + (double)gfhome_runner_share_s(timeout_s));
-    setenv("GFHOME_DEADLINE", runner_deadline, 1);
     /* The park: from the edge to the park height, in whole half-steps,
      * inside the window every head reaches without touching a stop. The
      * runner takes the steps after its reference; Z below is set to
@@ -505,14 +552,11 @@ static status_code_t gfcloud_home (sys_state_t entry_state)
     float z_spm = settings.axis[Z_AXIS].steps_per_mm;
     /* The head's free travel each way from the edge, as the focus card
      * found its stops; the fallback window until then. */
-    float below_f = cfg_read_float("lens_stop_below_steps", 0.0f);
-    float above_f = cfg_read_float("lens_stop_above_steps", 0.0f);
-    int below = below_f >= 1.0f && below_f <= 40.0f ? (int)below_f : LENS_WINDOW_DOWN;
-    int above = above_f >= 1.0f && above_f <= 40.0f ? (int)above_f : LENS_WINDOW_UP;
+    int below = 0, above = 0;
+    lens_window(&below, &above);
     int park = gfhome_park_steps(edge_z, park_z, z_spm, below, above);
-    char park_s[16];
-    snprintf(park_s, sizeof(park_s), "%d", park);
-    setenv("GFHOME_PARK_HALF_STEPS", park_s, 1);
+    char park_kv[48];
+    snprintf(park_kv, sizeof(park_kv), "GFHOME_PARK_HALF_STEPS=%d", park);
     /* The runner reports job state in the cooling client's place while it
      * holds the machine (the client is quiet in STATE_HOMING), and the
      * report channel asks for the supervisor's secret: without it every
@@ -520,22 +564,29 @@ static status_code_t gfcloud_home (sys_state_t entry_state)
      * the first motion that plays. The runner's client takes it out of
      * its own environment once read. */
     const char *secret = gfcool_report_secret();
-    if(*secret)
-        setenv("GF_REPORT_SECRET", secret, 1);
+    char secret_kv[64];
+    snprintf(secret_kv, sizeof(secret_kv), "GF_REPORT_SECRET=%s", secret);
+    char **envp = runner_env(deadline_kv, park_kv, *secret ? secret_kv : NULL);
 
-    pid_t pid = fork();
+    pid_t pid = envp ? fork() : -1;
     if(pid == 0) {
         setpgid(0, 0);   /* own process group: SIGTERM reaches the whole tree */
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        char sh[] = "sh", dash_c[] = "-c";
+        char *argv[] = { sh, dash_c, cmd, NULL };
+        execve("/bin/sh", argv, envp);
         _exit(127);
     }
-    unsetenv("GFHOME_DEADLINE");
-    unsetenv("GFHOME_PARK_HALF_STEPS");
-    unsetenv("GF_REPORT_SECRET");
+    /* The group is set from this side too, so a signal sent before the
+     * child has run its own call still reaches the group. */
+    if(pid > 0)
+        setpgid(pid, pid);
+    free(envp);
     if(pid < 0) {
         fflog(LOG_ERR, "gfhome: cannot spawn the homing runner");
-        if(!gf_stream_resume())
+        if(!gf_stream_resume()) {
+            report_message("Homing failed: the pulse device could not be taken back", Message_Warning);
             system_set_exec_alarm(Alarm_HomingFail);
+        }
         state_set(entry_state);
         return Status_IdleError;
     }
@@ -549,9 +600,16 @@ static status_code_t gfcloud_home (sys_state_t entry_state)
         pid_t r = waitpid(pid, &wstatus, WNOHANG);
         if(r == pid)
             exited = true;
-        else if(r < 0)
+        else if(r < 0 && errno == EINTR)
+            continue;
+        else if(r < 0) {
+            /* The child can no longer be waited for: it is not left to
+             * run on with the device. */
+            fflog(LOG_ERR, "gfhome: the homing runner cannot be waited for (%s) - killing it",
+                  strerror(errno));
+            kill(-pid, SIGKILL);
             break;
-        else {
+        } else {
             if(!pump(50000) && !aborted) {
                 aborted = true;
                 fflog(LOG_WARNING, "gfhome: abort - terminating the homing session");
@@ -585,6 +643,17 @@ static status_code_t gfcloud_home (sys_state_t entry_state)
          * enters the alarm state. On a clean abort the reset path owns
          * both; a lost device alarms unconditionally. */
         if(!resumed || !aborted) {
+            /* ALARM:18 alone says only that homing failed: the sender is
+             * told which way, ahead of it. */
+            char msg[96];
+            if(!resumed)
+                snprintf(msg, sizeof(msg), "Homing failed: the pulse device could not be taken back");
+            else if(term_sent)
+                snprintf(msg, sizeof(msg), "Homing failed: the homing session timed out");
+            else
+                snprintf(msg, sizeof(msg), "Homing failed: the homing runner exited with status %d",
+                         exited && WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1);
+            report_message(msg, Message_Warning);
             system_set_exec_alarm(Alarm_HomingFail);
             if(state_get() == STATE_HOMING)
                 state_set(STATE_IDLE);

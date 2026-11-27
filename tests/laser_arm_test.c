@@ -83,6 +83,7 @@
   lamp that something else changed written back. The driver's clock is
   stepped past a deadline (clock_skip), never slept through.
 */
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -120,6 +121,7 @@ static char  all_messages[4096];        /* every report, for the multi-step case
 static bool  stream_armed;          /* gf_stream_laser_arm(true) reached? */
 static bool  fire_gate_last;        /* gf_stream_fire_gate() argument */
 static uint32_t dose_period_last = 1;  /* gf_stream_laser_model() argument */
+static uint32_t dose_min_last;         /* and its shortest pulse */
 static bool  latch_locked_last;     /* the stream engine's ownership record */
 static int   latch_writes;
 static bool  latch_lock_fail;       /* a lock write does not take */
@@ -138,6 +140,8 @@ static float conf_floor_analog = -1.0f; /* laser_floor_analog, < 0 = absent */
 static float conf_floor_density = -1.0f;
 static float conf_button_timeout = -1.0f;   /* laser_button_timeout_s, < 0 = absent */
 static float conf_fan_grace = -1.0f;        /* cool_fan_grace_s, < 0 = absent */
+static float conf_pulse_ticks = -1.0f;      /* laser_pulse_ticks, < 0 = absent */
+static float conf_pulse_min = -1.0f;        /* laser_pulse_min_ticks, < 0 = absent */
 static float precomputed_min = -1.0f;   /* pwm_min_value at the last precompute */
 static int   precompute_calls;
 static int   settings_stores;           /* any EEPROM write would count here */
@@ -206,6 +210,11 @@ static const char *hold_at_msg;
 /* grblHAL's stop in an arm's pump, keyed to a switch read or to an ask of
    the engine (< 0 = off): the core's stop sets sys.cancel, so the pump
    returns false with no reset asked for. */
+/* The receive ring overrunning, keyed to a switch read (< 0 = off): what
+   the driver's real-time hook does with it inside an arm's pump. */
+bool gflaser_overrun_cancels_arm(void);
+static int  overrun_at_read = -1;
+static bool overrun_taken;
 static int  stop_at_read = -1, stop_at_ack = -1;
 static bool stop_landed;
 /* A report whose words hold this text drops the sender (a full transmit
@@ -246,12 +255,21 @@ void gfcool_operator_hold(void) { operator_holds++; }
    reports an alarm. */
 static int serial_gen_bump_after = -1;
 static int alarm_after_reads = -1;
+/* At this read the driver's clock steps on by skip_s (a wait's deadline
+   met without sleeping through it). */
+static int skip_at_read = -1;
+static double skip_s;
+static void clock_skip(double s);
 bool gfsw_read_raw(uint8_t *sw)
 {
     int i = sw_calls < sw_n ? sw_calls : sw_n - 1;
     bool ok = sw_calls < sw_fail_from;
+    if (skip_at_read >= 0 && sw_calls == skip_at_read)
+        clock_skip(skip_s);
     if (hold_at_read >= 0 && sw_calls == hold_at_read)
         hold_taken = gflaser_feed_hold_cancels_arm();
+    if (overrun_at_read >= 0 && sw_calls == overrun_at_read)
+        overrun_taken = gflaser_overrun_cancels_arm();
     if (stop_at_read >= 0 && sw_calls == stop_at_read)
         stop_landed = true;
     sw_calls++;
@@ -318,8 +336,11 @@ float gfio_conf_read_float(const char *k, float fb)
     if (!strcmp(k, "laser_floor_analog") && conf_floor_analog >= 0.0f) return conf_floor_analog;
     if (!strcmp(k, "laser_floor_density") && conf_floor_density >= 0.0f) return conf_floor_density;
     if (!strcmp(k, "laser_corner_gamma") && conf_gamma >= 0.0f) return conf_gamma;
-    if (!strcmp(k, "laser_button_timeout_s") && conf_button_timeout >= 0.0f) return conf_button_timeout;
+    if (!strcmp(k, "laser_button_timeout_s") && (conf_button_timeout >= 0.0f || isnan(conf_button_timeout)))
+        return conf_button_timeout;
     if (!strcmp(k, "cool_fan_grace_s") && conf_fan_grace >= 0.0f) return conf_fan_grace;
+    if (!strcmp(k, "laser_pulse_ticks") && conf_pulse_ticks >= 0.0f) return conf_pulse_ticks;
+    if (!strcmp(k, "laser_pulse_min_ticks") && conf_pulse_min >= 0.0f) return conf_pulse_min;
     return fb;
 }
 int gfio_conf_read(const char *k, char *v, size_t n)
@@ -334,10 +355,16 @@ int gfio_conf_read(const char *k, char *v, size_t n)
     }
     return -1;
 }
-void gf_stream_laser_model(uint32_t period, uint32_t min_ticks) { (void)min_ticks; dose_period_last = period; }
+void gf_stream_laser_model(uint32_t period, uint32_t min_ticks) { dose_min_last = min_ticks; dose_period_last = period; }
 void serial_poll(void) {}
 void serial_wait(long us) { (void)us; }
-void fflog(int prio, const char *fmt, ...) { (void)prio; (void)fmt; }
+static int status_logs;                 /* the state publisher's log lines */
+void fflog(int prio, const char *fmt, ...)
+{
+    (void)prio;
+    if (fmt && !strncmp(fmt, "gfstatus:", 9))
+        status_logs++;
+}
 void gfhome_reference_z(float z_mm, int below, int above) { (void)z_mm; (void)below; (void)above; }
 static unsigned client_gen = 1;     /* bumped to model a sender change */
 /* A sender change under the wait for the acknowledgment, keyed to the
@@ -419,10 +446,11 @@ static void clock_skip(double s) { clock_skew_ns += (long long)(s * 1e9); }
 /* --- driver source under test ---------------------------------------- */
 #define clock_gettime skewed_clock_gettime
 #include "../src/glowforge_laser.c"
-#undef clock_gettime
 /* The published state file (grbl.state) carries the module's alarm-3 count:
-   the publisher is included as well, with the stubs it reads below. */
+   the publisher is included as well, with the stubs it reads below, on the
+   same clock. */
 #include "../src/glowforge_status.c"
+#undef clock_gettime
 #include <sys/stat.h>              /* after the core headers: its macros clash with vfs.h */
 
 /* --- grbl core stubs (declared by the headers the source pulled in) --- */
@@ -439,7 +467,10 @@ static uint_fast16_t test_clear_bits(volatile uint_fast16_t *value, uint_fast16_
 bool serial_client_connected(void) { return false; }
 double serial_client_since(void) { return 0.0; }
 const char *serial_client_peer(void) { return ""; }
-void report_gcode_modes(stream_write_ptr write) { write("[GC:G0 M5]\r\n"); }
+static bool tx_blocked_val;             /* serial_tx_blocked(): a write waits on the TX ring */
+bool serial_tx_blocked(void) { return tx_blocked_val; }
+static int gc_renders;                  /* report_gcode_modes() calls */
+void report_gcode_modes(stream_write_ptr write) { gc_renders++; write("[GC:G0 M5]\r\n"); }
 void report_grbl_settings(bool all, void *data) { (void)all; (void)data; }
 parser_state_t gc_state;
 system_t sys;
@@ -599,6 +630,8 @@ static void reset_state(void)
     ack_calls = 0;
     ack_after_s = -1.0;
     conf_fan_grace = -1.0f;
+    conf_pulse_ticks = -1.0f;
+    conf_pulse_min = -1.0f;
     alarms_raised = 0;
     resets_requested = 0;
     cycle_starts = 0;
@@ -636,6 +669,7 @@ static void reset_state(void)
     verdict_fire_ok_val = true;
     decel_lit_val = false;
     conf_button_timeout = -1.0f;
+    skip_at_read = -1;
     cur_state = STATE_IDLE;
     memset(&sys, 0, sizeof(sys));
     laser_ok = false;
@@ -661,6 +695,8 @@ static void reset_state(void)
     gen_bump_after_ack_calls = -1;
     alarm_after_reads = -1;
     hold_at_read = hold_at_ack = -1;
+    overrun_at_read = -1;
+    overrun_taken = false;
     hold_at_msg = NULL;
     gen_bump_at_msg = NULL;
     hold_taken = false;
@@ -744,6 +780,19 @@ int main(void)
     CHECK(dose_period_last == 20, "no laser_power_model key selects the density dose model");
     CHECK(settings.pwm_spindle.pwm_min_value == 10.0f && precomputed_min == 10.0f,
           "the arm derives $35 from the density floor (10) and re-precomputes");
+
+    /* Case B2 - a laser_pulse_ticks past the unsigned range (2^32) still
+       hands the stream a density period: never the analog model's 0. A
+       laser_pulse_min_ticks past it is held at the same ceiling. */
+    reset_state();
+    script(true, true, 2);
+    conf_pulse_ticks = 4294967296.0f;
+    conf_pulse_min = 4294967296.0f;
+    dose_period_last = 0;
+    dose_min_last = 0;
+    (void)gflaser_arm();
+    CHECK(dose_period_last != 0, "a laser_pulse_ticks past the unsigned range keeps the density model");
+    CHECK(dose_min_last == 65535, "a laser_pulse_min_ticks past the unsigned range is held at the ceiling");
 
     /* Case C - blocked at the pre-wait check: refuses before arming. */
     reset_state();
@@ -1594,6 +1643,48 @@ int main(void)
     CHECK(alarms_raised == 0 && resets_requested == 1, "the standing alarm is not raised again, and the job is reset");
     alarm_after_reads = -1;
 
+    /* Case S19b - the wait runs with the latch unlocked, so a timeout that
+       is no number or out of range is the default 300 s, in the first arm
+       and in a held job's re-arm: never pressed, each ends at it, the
+       latch relocked. A sender change at the 20th read backstops a wait
+       that would not end. */
+    for (int bad = 0; bad < 2; bad++) {
+        const char *what = bad ? "1e6" : "NaN";
+        char msg[96];
+        reset_state();
+        script(true, true, 2);
+        switches(W_CLOSED, W_CLOSED, W_CLOSED, 3);
+        conf_button_timeout = bad ? 1e6f : NAN;
+        skip_at_read = 1;
+        skip_s = BUTTON_TIMEOUT_S_DEFAULT + 1.0;
+        serial_gen_bump_after = 20;
+        snprintf(msg, sizeof(msg), "a timeout of %s ends the first arm's wait at the default", what);
+        CHECK(!gflaser_arm() && !laser_ok && latch_locked_last &&
+              said("timed out waiting for the button") == 1, msg);
+
+        reset_state();
+        script(true, true, 2);
+        switches(W_CLOSED, W_CLOSED, W_PRESSED, 3);
+        m_word(m4, 1000.0f);
+        cur_state = STATE_HOLD;
+        atomic_store(&cur_state_value, 0);
+        disarm_at = 1.0;
+        gflaser_poll();
+        gflaser_poll();                         /* the grace closes the window in the hold */
+        sw_calls = 0;
+        switches(W_CLOSED, W_CLOSED, W_CLOSED, 1);
+        conf_button_timeout = bad ? 1e6f : NAN;
+        bool rearming = gflaser_resume_gate() && rearm_pending;
+        clock_skip(BUTTON_TIMEOUT_S_DEFAULT - 1.0);
+        gflaser_poll();
+        bool waits = rearm_pending;
+        clock_skip(2.0);
+        gflaser_poll();
+        snprintf(msg, sizeof(msg), "a timeout of %s ends the re-arm's wait at the default", what);
+        CHECK(rearming && waits && !rearm_pending && latch_locked_last &&
+              said("timed out waiting for the button - the job stays held") == 1, msg);
+    }
+
     printf("the arm's waits end on a feed hold, and the wait for the acknowledgment reads the switches:\n");
 
     /* Case FH1 - a feed hold in the button wait: taken by the arm, which
@@ -1609,6 +1700,33 @@ int main(void)
           "the arm ends refused: relocked, never armed, an alarm and a reset");
     CHECK(said("feed hold during arm - job canceled") == 1, "the refusal says why");
     CHECK(!gflaser_feed_hold_cancels_arm() && !arming, "outside an arm a feed hold is the core's");
+
+    /* Case OV1 - the receive ring overruns in the button wait (status
+       polls with a line end, a long wait): the arm is refused as a timeout
+       is, in its own words, not the overrun's. A press follows the
+       overrun's read: the refused arm never takes it. Outside an arm the
+       overrun is the driver's. */
+    reset_state();
+    script(true, true, 2);
+    switches(W_CLOSED, W_CLOSED, W_PRESSED, 3);
+    overrun_at_read = 1;
+    CHECK(!gflaser_arm() && overrun_taken, "an overrun in the button wait is taken by the arm");
+    CHECK(!laser_ok && latch_locked_last && !cool_armed_last && alarms_raised == 1 && resets_requested == 1,
+          "the arm ends refused: relocked, never armed, an alarm and a reset");
+    CHECK(said("the receive buffer filled during the button wait") == 1, "the refusal says why");
+    CHECK(!gflaser_overrun_cancels_arm() && alarms_raised == 1, "outside an arm an overrun is the driver's");
+
+    /* Case PR1 - the wait reports Idle, so the press line is said again
+       while it waits: once at the start, again past the repeat period. */
+    reset_state();
+    script(true, true, 2);
+    switches(W_CLOSED, W_CLOSED, W_PRESSED, 3);
+    skip_at_read = 1;
+    skip_s = PRESS_PROMPT_REPEAT_S + 1.0;
+    CHECK(gflaser_arm() && laser_ok, "a press after the repeat period arms");
+    CHECK(said("press the button to start the laser job") == 2,
+          "the press line is said at the start and again past the repeat period");
+    gflaser_disarm();
 
     /* Case FH2 - the same in the wait for the engine's acknowledgment
        (no switch source: no button wait). */
@@ -1773,6 +1891,54 @@ int main(void)
         CHECK(gflaser_alarm3_count() == k1 + 1 && strstr(body, want) != NULL,
               "a raise under a standing alarm 3 is published at once, as alarm3_raised");
         active = false;
+        unlink(path);
+        rmdir(dir);
+    }
+
+    /* Case AC3 - a failed write of grbl.state is logged once and retried
+       on the heartbeat, not given up for the session: the first heartbeat
+       after the cause clears publishes the file again, and says so once.
+       The cause here is a folder where the write's temporary file goes. */
+    {
+        char dir[] = "/tmp/laser_arm_test.XXXXXX", path[64], tmp[72];
+        reset_state();
+        CHECK(mkdtemp(dir) != NULL, "a state folder");
+        snprintf(state_dir, sizeof(state_dir), "%s", dir);
+        snprintf(path, sizeof(path), "%s/grbl.state", dir);
+        snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+        CHECK(mkdir(tmp, 0700) == 0, "the write's temporary path taken by a folder");
+        active = true;
+        failing = false;
+        next_heartbeat = 0.0;
+        int l0 = status_logs;
+        gfstatus_poll();
+        clock_skip(HEARTBEAT_S + 0.1);
+        gfstatus_poll();
+        CHECK(access(path, F_OK) != 0 && status_logs == l0 + 1,
+              "a failed write is logged once, and its retry on the heartbeat is not");
+        rmdir(tmp);
+        gfstatus_poll();
+        bool early = access(path, F_OK) == 0;
+        clock_skip(HEARTBEAT_S + 0.1);
+        gfstatus_poll();
+        CHECK(!early && access(path, F_OK) == 0 && status_logs == l0 + 2,
+              "the heartbeat after the cause clears publishes grbl.state again, and says so once");
+        /* Case AC4 - a poll inside a write that waits on the TX ring
+           renders nothing (the core's reporters share static buffers
+           with that write); the next poll after it does. */
+        clock_skip(HEARTBEAT_S + 0.1);
+        int r0 = gc_renders;
+        tx_blocked_val = true;
+        gfstatus_poll();
+        bool rendered_blocked = gc_renders != r0;
+        tx_blocked_val = false;
+        gfstatus_poll();
+        CHECK(!rendered_blocked && gc_renders == r0 + 1,
+              "a poll inside a blocked TX write renders nothing; the next one does");
+        active = false;
+        failing = false;
+        unlink(path);
+        snprintf(path, sizeof(path), "%s/grbl.settings", dir);
         unlink(path);
         rmdir(dir);
     }
@@ -2088,10 +2254,29 @@ int main(void)
     onProgramCompleted(ProgramFlow_CompletedM2, false);
     rd_state = "running";
     cur_state = STATE_HOLD;
+    {
+        int writes = latch_writes;
+        spindleSetState(NULL, on, 1000.0f);
+        CHECK(!laser_ok && latch_locked_last && pumps == 0 &&
+              !((spindle_state_t){ .value = atomic_load(&cur_state_value) }).on,
+              "a laser-on in a held state closes the pending window with no wait and stays dark");
+        CHECK(alarms_raised == 0 && resets_requested == 0 && latch_writes == writes + 1,
+              "and raises nothing, resets nothing, and writes the latch once, for the close");
+    }
+    /* With a switch device an arm would wait for the press, its pump
+       inside the core's suspend loop: in a held state none is asked for,
+       however ready the press is. */
+    reset_state();
+    hw_active = true;
+    sw_present = true;
+    switches(W_CLOSED, W_CLOSED, W_PRESSED, 3);
+    cur_state = STATE_HOLD;
     spindleSetState(NULL, on, 1000.0f);
-    CHECK(!laser_ok && latch_locked_last && pumps == 0 &&
-          !((spindle_state_t){ .value = atomic_load(&cur_state_value) }).on,
-          "a laser-on in a held state closes the pending window with no wait and stays dark");
+    CHECK(!laser_ok && latch_locked_last && latch_writes == 0 && sw_calls == 0 && pumps == 0 &&
+          alarms_raised == 0 && resets_requested == 0 &&
+          !((spindle_state_t){ .value = atomic_load(&cur_state_value) }).on &&
+          strstr(all_messages, "hold and resume again to re-arm") != NULL,
+          "a laser-on in a held state with the press ready opens no window and stays dark");
 
     printf("the emission witness, once a second with the window closed:\n");
 
@@ -2671,6 +2856,16 @@ int main(void)
     CHECK(!laser_ok && !stream_armed && latch_locked_last, "a completed home closes the window and locks the latch");
     CHECK(homed_calls == 1 && homed_cycle.mask == (X_AXIS_BIT | Y_AXIS_BIT) && homed_success,
           "the end of the home is passed on to the handler registered before the module");
+    /* A provider that runs in the homing state (the web service's) closes
+       the window at the poll that reads that state, not at the home's end:
+       its whole session runs with the latch locked. */
+    reset_state();
+    script(true, true, 2);
+    CHECK(gflaser_arm() && laser_ok, "armed for a home's start");
+    cur_state = STATE_HOMING;
+    gflaser_poll();
+    CHECK(!laser_ok && !stream_armed && latch_locked_last,
+          "the homing state closes an open window at the poll that reads it");
 
     printf("the button lamp, and the refusal that names the panel:\n");
 

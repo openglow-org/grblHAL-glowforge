@@ -58,10 +58,11 @@ int main (void)
 
     /* ---- the bit numbers: the device tree's, written as numbers ---- */
 
+    /* The button's and HV_ENABLE's: no decode below reads them from a
+       literal word. The doors' and the interlock's are the literal word's
+       next. */
     expect("button is bit 2", SW_BIT_BUTTON == 2, true);
-    expect("doors is bit 3", SW_BIT_DOORS == 3, true);
     expect("hv_enable is bit 4", SW_BIT_HV_ENABLE == 4, true);
-    expect("interlock is bit 5", SW_BIT_INTERLOCK == 5, true);
 
     /* A word built from the integers, not the macros: bit 3 alone (lid
        closed, loop closed) gates nothing; bit 5 with it (loop open) is a

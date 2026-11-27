@@ -14,7 +14,8 @@
   in a row, so a transient failure never fakes an edge, and reads the
   door open from the third: the window closes, once, the core is shown
   the door where it shows a real one, and a read that succeeds ends it.
-  A first read that fails at startup reads open too. A device that keeps
+  A first read that fails at startup reads open too, and a failed read in
+  a running job with the lid open keeps it open. A device that keeps
   failing is opened again once a second, and only a device that answers
   to the switches' name replaces it (open and ioctl are faked for that
   case). A cancel already in flight must not wait on a failed read: its
@@ -22,9 +23,7 @@
   drives it through the file-backed test source, and proves that a
   cancel waiting for the kernel to drain sends its reset on a poll whose
   switch read fails, using the stream engine's reading of the kernel
-  (idle without a device). The file is a switch source only in a
-  null-sink run: with GFSINK set and no switch device, there is no
-  switch source, and the laser arm has no button to read.
+  (idle without a device).
 
   A lid or loop that opens while the laser's window is open closes the
   window, at Idle too; a cancel is pending until its reset has landed.
@@ -191,16 +190,8 @@ int main (void)
     setenv("GF_SWITCH_FILE", path, 1);
     hal.control.interrupt_callback = control_cb;
 
-    printf("the switch file that GF_SWITCH_FILE names, honored only in a null-sink run:\n");
-
-    /* On a machine the supervisor sets GFSINK: with no switch device the
-       file is no switch source. */
-    setenv("GFSINK", "/dev/glowforge", 1);
-    gfsw_init();
-    CHECK(!gfsw_available(), "with GFSINK set, the switch file is no switch source");
-    unsetenv("GFSINK");
-    grbl.on_state_change = NULL;                    /* the next init chains afresh */
-
+    /* A null-sink run: the file is the switch source (the test hook's
+       gate is xy_scale_test's). */
     gfsw_init();
     CHECK(gfsw_available(), "the file-backed switch source is available");
 
@@ -264,6 +255,59 @@ int main (void)
         disarms = d0;                               /* the cases below count from here */
     }
 
+    printf("the lid cancel closes the window before anything else:\n");
+
+    /* The lid opened at Idle with the window closed (no edge close), then
+       the job parks in the door: the cancel closes the window on that
+       poll, ahead of its reset, which waits for the kernel's tail. */
+    {
+        int d0 = disarms;
+        armed_val = false;
+        cur_state = STATE_IDLE;
+        write_word(path, 0);                        /* the lid open */
+        gfsw_poll();
+        CHECK(disarms == d0, "an opening with the window closed closes nothing");
+        kernel_idle_val = false;
+        cur_state = STATE_SAFETY_DOOR;
+        sys.parking_state = Parking_DoorAjar;
+        gfsw_poll();
+        CHECK(cancel_state == Cancel_WaitDrain && disarms == d0 + 1 && resets_requested == 0,
+              "the cancel closes the window on the poll that cancels, before its reset is sent");
+        cancel_state = Cancel_None;
+        door_hidden = false;
+        hold_seen = false;
+        sys.parking_state = Parking_DoorClosed;
+        cur_state = STATE_IDLE;
+        kernel_idle_val = true;
+        write_word(path, 1u << SW_BIT_DOORS);
+        gfsw_poll();
+        disarms = d0;
+    }
+
+    /* The drain wait is bounded: a kernel that never reads idle still
+       gets the cancel's reset once DRAIN_WAIT_S has passed since the
+       park, and not before. */
+    {
+        int r0 = resets_requested;
+        cancel_state = Cancel_WaitDrain;
+        door_hidden = true;
+        cur_state = STATE_SAFETY_DOOR;
+        kernel_idle_val = false;
+        park_at = wall_s();
+        gfsw_poll();
+        bool early = resets_requested != r0;
+        park_at = wall_s() - (DRAIN_WAIT_S + 0.1);
+        gfsw_poll();
+        CHECK(!early && resets_requested == r0 + 1,
+              "a kernel that never drains gets the cancel's reset at the drain wait's bound, not before");
+        cancel_state = Cancel_None;
+        door_hidden = false;
+        hold_seen = false;
+        cur_state = STATE_IDLE;
+        kernel_idle_val = true;
+        resets_requested = r0;
+    }
+
     printf("a cancel in flight under a failed switch read:\n");
 
     /* The job is canceled and waits for the kernel to drain the hold's
@@ -315,6 +359,18 @@ int main (void)
     gfsw_poll();
     CHECK(state.safety_door_ajar == Off && !device_lost && poll_fails == 0,
           "a read that succeeds ends it: the lid reads closed again");
+
+    /* A failed read keeps an open lid open: in a running job the lid
+       opens, then a read fails, and no closed door reaches the core. */
+    write_word(path, 0);                            /* lid open, read */
+    gfsw_poll();
+    bool shown = delivered.safety_door_ajar == On;
+    unlink(path);
+    gfsw_poll();
+    CHECK(shown && gfsw_get_state().safety_door_ajar == On && delivered.safety_door_ajar == On,
+          "a failed read keeps an open lid open in a running job");
+    write_word(path, 1u << SW_BIT_DOORS);
+    gfsw_poll();
 
     /* A failed read is no press: a button held across a lost device gives
        no press edge when the device reads again. */

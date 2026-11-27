@@ -397,11 +397,37 @@ bool gfcool_decel_lit (void)
  * answers only once it has taken the report, its withdrawal of the
  * acknowledgment included). A refused connection is an answer only to a
  * harness that stands in for the engine with no listener (harness_engine). */
+static bool report_unanswered;      /* reporter thread: the last report went unanswered */
+
+/* One log line per episode of unanswered reports, at its start (the
+ * engine's status line, or the refused connection) and one at its end, so
+ * an arm that then waits on the acknowledgment has its cause in the log.
+ * The report's secret is never in it. */
+static void report_note (bool *unanswered, bool ok, bool refused, const char *resp, ssize_t n)
+{
+    if(!ok && !*unanswered) {
+        char status[48] = "no answer";
+        if(refused)
+            snprintf(status, sizeof(status), "connection refused");
+        else if(n > 0) {
+            size_t i = 0;
+            for(; i < (size_t)n && i < sizeof(status) - 1 && resp[i] >= ' ' && resp[i] < 0x7f; i++)
+                status[i] = resp[i];
+            status[i] = '\0';
+        }
+        fflog(LOG_WARNING, "gfcool: a job report was not answered (%s); the arm's acknowledgment "
+              "waits on it", status);
+    } else if(ok && *unanswered)
+        fflog(LOG_NOTICE, "gfcool: job reports are answered again");
+    *unanswered = !ok;
+}
+
 static bool report_answered (bool refused, const char *resp, ssize_t n)
 {
-    if(refused)
-        return harness_engine;
-    return n >= 12 && !strncmp(resp, "HTTP/1.", 7) && !strncmp(resp + 8, " 200", 4);
+    bool ok = refused ? harness_engine
+                      : n >= 12 && !strncmp(resp, "HTTP/1.", 7) && !strncmp(resp + 8, " 200", 4);
+    report_note(&report_unanswered, ok, refused, resp, n);
+    return ok;
 }
 
 /* One POST, on the reporter thread only. localhost:
@@ -412,7 +438,7 @@ static bool report_answered (bool refused, const char *resp, ssize_t n)
  * answered it (report_answered). */
 static bool report_send (const char *mode, bool armed, bool density)
 {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if(fd < 0)
         return false;
 
@@ -593,7 +619,7 @@ static void verdict_read (void)
      * The window changes on this thread only, so it cannot change under
      * the read. */
     bool own_window = atomic_load(&rep_answered_gen) == win_gen;
-    FILE *f = fopen(verdict_file, "r");
+    FILE *f = fopen(verdict_file, "re");
     if(!f)
         return;
     size_t n = fread(body, 1, sizeof(body) - 1, f);
@@ -613,8 +639,8 @@ static void verdict_read (void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     double age = (double)ts.tv_sec + ts.tv_nsec / 1e9 - ts_mono;
-    if(age < 0.0 || age > VERDICT_MAX_AGE_MS / 1000.0)
-        return;     /* stale publisher; let the cache expire */
+    if(!(age >= 0.0 && age <= VERDICT_MAX_AGE_MS / 1000.0))
+        return;     /* stale publisher, or a stamp that is no number; let the cache expire */
 
     /* Flags first, deadline last (release): see the cache comment. */
     atomic_store_explicit(&v_hold, json_bool(body, "hold", true), memory_order_relaxed);
@@ -658,6 +684,19 @@ static void fallback_fans (void)
 
 /* ---------------------------------------------------------------- api */
 
+/* The report secret: 32 hex digits, or none. One the supervisor handed
+ * malformed is dropped, and said once, never its value: without it every
+ * report is refused. */
+static void secret_take (const char *rs)
+{
+    if(rs && strlen(rs) == sizeof(report_secret) - 1 &&
+       strspn(rs, "0123456789abcdef") == sizeof(report_secret) - 1)
+        strcpy(report_secret, rs);
+    else if(rs && *rs)
+        fflog(LOG_ERR, "gfcool: GF_REPORT_SECRET is not 32 hex digits; job reports go without "
+              "it and the engine refuses them");
+}
+
 void gfcool_init (void)
 {
     const char *v = getenv("FORGECTRL_PORT");
@@ -672,10 +711,7 @@ void gfcool_init (void)
      * as it is). Out of the environment once read: nothing this process
      * starts inherits it, and the homing runner, which reports in this
      * client's place, is handed it at its spawn. */
-    const char *rs = getenv("GF_REPORT_SECRET");
-    if(rs && strlen(rs) == sizeof(report_secret) - 1 &&
-       strspn(rs, "0123456789abcdef") == sizeof(report_secret) - 1)
-        strcpy(report_secret, rs);
+    secret_take(getenv("GF_REPORT_SECRET"));
     unsetenv("GF_REPORT_SECRET");
     next_report_ms = mono_ms();
     next_verdict_ms = mono_ms();
@@ -839,22 +875,26 @@ void gfcool_poll (void)
 
         if(!fresh) {
             /* No verdict: fire is blocked (freshness), motion holds,
-             * and an armed window gets the fallback airflow (a lit
-             * deceleration ended at the top of this poll). */
+             * a jog is canceled as under a holding verdict, and an armed
+             * window gets the fallback airflow (a lit deceleration ended
+             * at the top of this poll). */
             if(laser_on_window || coolant_reported.flood) {
                 if(!stale_warned) {
                     stale_warned = true;
                     warn("cooling service lost - fire blocked, holding");
-                    /* The engine only runs the check heater inside this
-                     * window; if it died mid-check the heater is still
-                     * on, and like the fallback fans this is a write
-                     * nobody else will make now. */
-                    gfio_wr_attr("thermal/heater_pwm", "0");
                 }
                 if(st == STATE_CYCLE)
                     hold_take(true);
                 else if(st & STATE_HOLD)
                     rehold_said = false;
+                else if(st == STATE_JOG) {
+                    /* grblHAL never holds a jog; cancel it instead. */
+                    protocol_enqueue_realtime_command(CMD_JOG_CANCEL);
+                    if(!jog_warned) {
+                        jog_warned = true;
+                        warn("jog canceled: the cooling service is lost");
+                    }
+                }
                 if(laser_on_window && !fallback_done) {
                     fallback_done = true;
                     fallback_fans();

@@ -34,26 +34,19 @@
 
 bool memcpy_to_eeprom(uint32_t destination, uint8_t *source, uint32_t size, bool with_checksum)
 {
-    uint32_t dest = destination;
-    uint8_t *src = source;
-    uint32_t sz = size;
-
-    for(; size > 0; size--)
-        eeprom_put_char(dest++, *(source++));
+    bool ok = eeprom_write_block(destination, source, size);
 
     if(with_checksum) {
-        uint16_t checksum = calc_checksum(src, sz);
-        eeprom_put_char(dest++, checksum & 0xFF);
-#if NVS_CRC_BYTES > 1
-        eeprom_put_char(dest, checksum >> 8);
-#endif
+        uint16_t checksum = calc_checksum(source, size);
+        uint8_t crc[2] = { checksum & 0xFF, checksum >> 8 };
+        ok = eeprom_write_block(destination + size, crc, NVS_CRC_BYTES) && ok;
     }
 
     /* One sync per block write: a power loss right after a settings
-     * change must not leave a torn block on the flash. */
-    eeprom_sync();
-
-    return true;
+     * change must not leave a torn block on the flash. The result goes
+     * to the core, which retries a failed block and warns after five
+     * failed syncs. */
+    return eeprom_sync() && ok;
 }
 
 bool memcpy_from_eeprom(uint8_t *destination, uint32_t source, uint32_t size, bool with_checksum)

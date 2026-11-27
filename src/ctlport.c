@@ -117,6 +117,7 @@
 #endif
 
 #include "ctlport.h"
+#include "fflog.h"
 #include "serial.h"
 #include "glowforge_homing.h"
 #include "glowforge_io.h"
@@ -624,25 +625,40 @@ unsigned ctlport_pollfds (struct pollfd *fds)
     return n;
 }
 
+/* A port that cannot be made leaves the panel's motion requests with no
+ * controller to answer them: said once, with the step that failed. */
+static void port_failed (const char *path, const char *step)
+{
+    fflog(LOG_ERR, "ctlport: no controller port at %s (%s: %s)", path, step, strerror(errno));
+}
+
 void ctlport_init (void)
 {
     struct sockaddr_un sa = { .sun_family = AF_UNIX };
     const char *dir = gfio_test_hook("GF_STATE_DIR");
 
     if(snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/" SOCK_NAME,
-                dir && *dir ? dir : STATE_DIR_DEFAULT) >= (int)sizeof(sa.sun_path))
+                dir && *dir ? dir : STATE_DIR_DEFAULT) >= (int)sizeof(sa.sun_path)) {
+        errno = ENAMETOOLONG;
+        port_failed(dir && *dir ? dir : STATE_DIR_DEFAULT, "the path");
         return;
+    }
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if(fd < 0)
+    if(fd < 0) {
+        port_failed(sa.sun_path, "socket");
         return;
+    }
 
     /* 0600 from the first instant: on Linux the bound name takes the mode
      * of the socket, so it is set before the bind and never through the
      * process-wide umask, which the stream threads share. */
     unlink(sa.sun_path);
-    if(fchmod(fd, 0600) != 0 ||
-        bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 1) != 0) {
+    const char *step = fchmod(fd, 0600) != 0 ? "fchmod"
+                     : bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 ? "bind"
+                     : listen(fd, 1) != 0 ? "listen" : NULL;
+    if(step) {
+        port_failed(sa.sun_path, step);
         close(fd);
         return;
     }

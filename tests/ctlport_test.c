@@ -25,6 +25,8 @@
   - A jog whose client hangs up before the jog's status comes back is
     canceled as it starts: the jog is a gone client's, and its dead-man
     is gone with it. The client that connected meanwhile gets no reply.
+  - A port that cannot be made (a bind into a folder that is not there)
+    is logged.
 */
 #include <stdbool.h>
 #include <stddef.h>
@@ -93,6 +95,8 @@ void gfmcode_state_json (char *buf, size_t len) { snprintf(buf, len, "null"); }
 bool gfrelease_active (void) { return false; }
 bool gftray_out (void) { return false; }
 bool gf_stream_kernel_idle (void) { return true; }
+static int logs;                                /* fflog() lines */
+void fflog (int prio, const char *fmt, ...) { (void)prio; (void)fmt; logs++; }
 
 /* --- the core ------------------------------------------------------------ */
 
@@ -160,10 +164,21 @@ int main (void)
         return 1;
     }
     unsetenv("GFSINK");
-    setenv("GF_STATE_DIR", dir, 1);
-    snprintf(sock_path, sizeof(sock_path), "%s/" SOCK_NAME, dir);
     hal.stream.write = stream_write;
     hal.set_bits_atomic = set_bits;
+
+    printf("A port that cannot be made is said:\n");
+    {
+        char missing[160];
+        snprintf(missing, sizeof(missing), "%s/no-such-folder", dir);
+        setenv("GF_STATE_DIR", missing, 1);
+        int l0 = logs;
+        ctlport_init();
+        CHECK(port_listen_fd < 0 && logs == l0 + 1, "a port whose bind fails is logged, once");
+    }
+
+    setenv("GF_STATE_DIR", dir, 1);
+    snprintf(sock_path, sizeof(sock_path), "%s/" SOCK_NAME, dir);
     ctlport_init();
     if(port_listen_fd < 0 || !inj_done_cb) {
         printf("FAIL: the port did not start\n");

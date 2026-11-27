@@ -52,6 +52,7 @@
 #include "grbl/state_machine.h"
 #include "grbl/system.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,16 +80,39 @@ static const char *marker_path (void)
     return path;
 }
 
+/* The release's marker. Its readers (gfrelease_adopt below, and forgectrl)
+ * test only that it exists, so the release is saved when the marker
+ * exists, whatever its write and its close did; a failed write is logged.
+ * A marker that cannot be made leaves the release in force for this
+ * controller alone: a restart would energize the motors the operator
+ * released, so the sender is told, and the log. So is a marker that an
+ * energize cannot remove (one that still exists, by the same test): a
+ * restart would take the release over again, and the energize stands. */
 static void marker_set (bool on)
 {
     if(on) {
-        FILE *f = fopen(marker_path(), "w");
-        if(f) {
-            fputs("released\n", f);
-            fclose(f);
+        FILE *f = fopen(marker_path(), "we");
+        bool wrote = f != NULL && fputs("released\n", f) >= 0;
+        if(f != NULL && fclose(f) != 0)
+            wrote = false;
+        bool ok = access(marker_path(), F_OK) == 0;
+        if(ok && !wrote)
+            fflog(LOG_WARNING, "release: the marker %s was made, but its write failed", marker_path());
+        if(!ok) {
+            fflog(LOG_ERR, "release: the marker %s could not be made; a controller restart "
+                  "would energize X and Y", marker_path());
+            report_message("Motors released, but not saved: a controller restart energizes X and Y",
+                           Message_Warning);
         }
-    } else
-        unlink(marker_path());
+    } else if(unlink(marker_path()) != 0) {
+        int err = errno;
+        if(access(marker_path(), F_OK) == 0) {
+            fflog(LOG_ERR, "release: the marker %s could not be removed (%s); a controller restart "
+                  "releases X and Y again", marker_path(), strerror(err));
+            report_message("Motors energized, but the release marker could not be removed: "
+                           "a controller restart releases X and Y again", Message_Warning);
+        }
+    }
 }
 
 bool gfrelease_active (void)

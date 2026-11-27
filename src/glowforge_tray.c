@@ -40,6 +40,7 @@
 #include "fflog.h"
 #include "glowforge_homing.h"
 #include "glowforge_io.h"
+#include "serial.h"
 #include "stepper_stream.h"
 
 #include "grbl/hal.h"
@@ -143,11 +144,15 @@ long gftray_shift_steps (void)
     return shift;
 }
 
+/* A switch that did not take holds the job its M103 is a line of. The
+ * controller port's M103 (the panel's tray op) has no job behind it: the
+ * port answers it error:saved, and nothing is held. */
 static void hold_job (const char *msg)
 {
     report_message(msg, Message_Warning);
     fflog(LOG_WARNING, "tray: %s", msg);
-    system_set_exec_state_flag(EXEC_FEED_HOLD);
+    if(!serial_injected_line_runs())
+        system_set_exec_state_flag(EXEC_FEED_HOLD);
 }
 
 /* The switch itself: the marker first, so a mode that could not be saved

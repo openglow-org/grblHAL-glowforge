@@ -234,6 +234,25 @@ int main (void)
     conf_reader();
     current_writes();
 
+    /* The test-hook gate: a hook is honored only in a null-sink run
+     * (GFSINK unset or empty); with GFSINK set every reader takes its
+     * default. serial_test's lint proves every hook goes through it. */
+    setenv("GF_HOOK_PROBE", "on", 1);
+    unsetenv("GFSINK");
+    const char *unset_v = gfio_test_hook("GF_HOOK_PROBE");
+    setenv("GFSINK", "", 1);
+    const char *empty_v = gfio_test_hook("GF_HOOK_PROBE");
+    setenv("GFSINK", "/dev/glowforge", 1);
+    const char *set_v = gfio_test_hook("GF_HOOK_PROBE");
+    unsetenv("GFSINK");
+    unsetenv("GF_HOOK_PROBE");
+    if (!unset_v || strcmp(unset_v, "on") || !empty_v || strcmp(empty_v, "on") || set_v) {
+        printf("FAIL the test-hook gate: GFSINK unset %s, empty %s, set %s\n",
+               unset_v ? unset_v : "(none)", empty_v ? empty_v : "(none)", set_v ? set_v : "(none)");
+        failures++;
+    } else
+        printf("ok   a test hook is honored with GFSINK unset or empty, and not with it set\n");
+
     /* The key names a mode or nothing: no rounding, no prefixes. */
     expect_parse("8", 8);
     expect_parse("16", 16);

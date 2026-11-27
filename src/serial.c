@@ -34,6 +34,7 @@
 #include "driver.h"
 #include "glowforge_laser.h"
 #include "glowforge_mcode.h"
+#include "glowforge_switches.h"
 #include "platform.h"
 
 #include "grbl/hal.h"
@@ -86,6 +87,11 @@ static bool inj_status_due = false;     /* its last byte was read: the next stat
 static status_code_t inj_saved_error;   /* the sender's held parser error, put back after it */
 static bool hold_sender = false;
 static bool sender_line_open = false;   /* the core read a sender line whose status is not out yet */
+static bool sender_line_word = false;   /* the core has read no word of that line yet */
+static bool sender_line_dollar = false; /* that line is a $ command */
+static bool refusing = false;           /* a sender line refused while the lid cancel runs */
+static bool refused_said = false;       /* this cancel's refusal has said why */
+static uint8_t refused_eol = 0;         /* the end-of-line byte that ended a refused line */
 static serial_inject_done_ptr inj_done = NULL;
 static status_message_ptr status_message_chain = NULL;
 static on_report_handlers_init_ptr report_handlers_init_chain = NULL;
@@ -108,6 +114,7 @@ void serial_set_listen_fd (int fd)
 
 static void serialRxFlush (void);
 static void serialRxCancel (void);
+static void serialWriteS (const char *data);
 
 /* The status of a line the displaced sender was running is that sender's,
  * not the next one's: swallowed when it comes (inject_status_message).
@@ -180,26 +187,72 @@ static int32_t serialGetC (void)
      * pointers: a reset it asks for may touch the ring. */
     gflaser_input_poll();
 
-    bptr = rxbuffer.tail;
-    if(bptr == rxbuffer.head)
-        return -1; // no data available else EOF
+    bool injected, line_start;
+    for(;;) {
+        bptr = rxbuffer.tail;
+        if(bptr == rxbuffer.head)
+            return -1; // no data available else EOF
 
-    /* The read gate holds the sender's bytes in the ring. An injected line
-     * and a cancel pass it, and so does an empty line: an end-of-line byte
-     * the core meets between lines. LightBurn polls '?' with an end of
-     * line behind it, about twice a second; the core answers an empty line
-     * ok in every state, the jog state included, and held back, those oks
-     * would arrive in a burst when the jog ends. */
-    if(hold_sender && !inj_left && rxbuffer.data[bptr] != ASCII_CAN &&
-        !(is_eol(rxbuffer.data[bptr]) && !read_midline))
-        return -1;
+        /* The read gate holds the sender's bytes in the ring. An injected line
+         * and a cancel pass it, and so does an empty line: an end-of-line byte
+         * the core meets between lines. LightBurn polls '?' with an end of
+         * line behind it, about twice a second; the core answers an empty line
+         * ok in every state, the jog state included, and held back, those oks
+         * would arrive in a burst when the jog ends. */
+        if(hold_sender && !inj_left && rxbuffer.data[bptr] != ASCII_CAN &&
+            !(is_eol(rxbuffer.data[bptr]) && !read_midline))
+            return -1;
 
-    bool injected = inj_left > 0;
-    data = (int32_t)rxbuffer.data[bptr++];          // Get next character, increment tmp pointer
-    rxbuffer.tail = bptr & (RX_BUFFER_SIZE - 1);    // and update pointer
+        injected = inj_left > 0;
+        line_start = !read_midline;
+        data = (int32_t)rxbuffer.data[bptr++];          // Get next character, increment tmp pointer
+        rxbuffer.tail = bptr & (RX_BUFFER_SIZE - 1);    // and update pointer
+
+        /* While the lid cancel runs (from the cancel until the return move
+         * is back at Idle), the sender's lines are refused: the core never
+         * reads them, and each gets error:9 at its end of line, the first
+         * of a cancel with a line that says why. The job is being canceled
+         * and the sender reset; a line that ran now would run with the
+         * door hidden. A cancel byte (only ever behind a flush, which
+         * ends a refused line) goes on to the core. The second half of a
+         * refused line's CR LF pair goes with it: the core never saw the
+         * first, and would answer the second as an empty line. */
+        if(!injected && refused_eol) {
+            uint8_t pair = refused_eol;
+            refused_eol = 0;
+            if(is_eol((uint8_t)data) && data != pair)
+                continue;
+        }
+        if(!injected && data != ASCII_CAN &&
+           (refusing || (line_start && !is_eol((uint8_t)data) && gfsw_cancel_running()))) {
+            if(!refusing && !refused_said) {
+                refused_said = true;
+                serialWriteS("[MSG:Warning: the lid cancel is still running: a sender line is "
+                             "refused until the head is back at the job start]\r\n");
+            }
+            refusing = !is_eol((uint8_t)data);
+            if(!refusing) {
+                refused_eol = (uint8_t)data;
+                grbl.report.status_message(Status_SystemGClock);
+            }
+            continue;
+        }
+        if(line_start && !injected && !gfsw_cancel_running())
+            refused_said = false;
+        break;
+    }
     read_midline = !is_eol((uint8_t)data) && data != ASCII_CAN;    // the core clears its line at a cancel
-    if(!injected && read_midline)
+    if(!injected && read_midline) {
+        if(line_start) {
+            sender_line_word = true;                // its first word is still to come
+            sender_line_dollar = false;
+        }
+        if(sender_line_word && data != ' ' && data != '\t') {
+            sender_line_word = false;
+            sender_line_dollar = data == '$';
+        }
         sender_line_open = true;                    // its status clears it
+    }
 
     if(inj_left) {
         /* The core runs a line at its end-of-line byte, before it reads
@@ -207,8 +260,12 @@ static int32_t serialGetC (void)
          * has run and its status stands in gc_state, and the status that
          * follows the injected line's last byte is the injected line's. */
         if(inj_first) {
+            /* The sender's held error is kept for the sender, and the
+             * injected line runs clear of it: the core would refuse a
+             * G-code line under it. */
             inj_first = false;
             inj_saved_error = gc_state.last_error;
+            gc_state.last_error = Status_OK;
         }
         if(--inj_left == 0)
             inj_status_due = true;
@@ -237,6 +294,8 @@ static void serialRxFlush (void)
     sender_midline = false;
     read_midline = false;               // the core flushes its line buffer on the same occasions
     sender_line_open = false;           // and a line whose run was aborted gets no status
+    refusing = false;
+    refused_eol = 0;
     orphan_status = false;
 
     /* An injected line goes with the rest, and its source is told. A line
@@ -269,6 +328,14 @@ static void serialRxCancel (void)
  * the bound is a safety action and stays a whole second, not tighter. */
 #define TX_STALL_MS 1000
 
+static void tx_drain (void);
+
+/* The wait drains the ring to the sender itself, every turn: the blocking
+ * callback runs the driver's realtime hook, whose poll drains it too, but
+ * not when the write was made from inside that hook (the core does not
+ * run the hook again while it runs), nor when it nests inside a write
+ * that already waits. A sender that reads keeps its connection either
+ * way; one that stops reading is dropped at the bound. */
 static bool serialPutC (const uint8_t c)
 {
     uint_fast16_t next_head;
@@ -282,10 +349,16 @@ static bool serialPutC (const uint8_t c)
         tx_blocked = true;
 
         while(txbuffer.tail == next_head) {
-            // hal.stream_blocking_callback -> protocol_execute_realtime ->
-            // our realtime hook -> serial_poll() drains TX on this thread.
-            if(!hal.stream_blocking_callback())
+            tx_drain();
+            if(txbuffer.tail != seen_tail) {                    // progress: restart the clock
+                seen_tail = txbuffer.tail;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                continue;
+            }
+            if(!hal.stream_blocking_callback()) {
+                tx_blocked = false;                             // a reset: the write ends here
                 return false;
+            }
             if(txbuffer.tail != seen_tail) {                    // progress: restart the clock
                 seen_tail = txbuffer.tail;
                 clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -361,10 +434,55 @@ const io_stream_t *serialInit (void)
 
 /* --- fd transport pump --------------------------------------------------- */
 
+/* Port 23 is the telnet port, and a telnet client opens with option
+ * negotiation: IAC (0xFF) and a command byte, an option byte after WILL,
+ * WONT, DO and DONT, and a subnegotiation from IAC SB to IAC SE. Passed
+ * on, those bytes would reset the controller (FF FD 03, FF FB 18), hold
+ * it (FF FB 21) or leave a junk line's error held. Over TCP they are
+ * dropped, with no reply; Grbl uses no 0xFF. A subnegotiation is dropped
+ * to its IAC SE or for TN_SB_MAX bytes, whichever comes first, so a stray
+ * IAC SB cannot swallow a job. */
+enum { TN_DATA, TN_IAC, TN_OPT, TN_SB, TN_SB_IAC };
+#define TN_SB_MAX 64
+static uint8_t tn_state = TN_DATA;
+static uint8_t tn_sb_left;
+
+static bool telnet_drop (uint8_t c)
+{
+    switch(tn_state) {
+        case TN_DATA:
+            if(c != 0xFF)
+                return false;
+            tn_state = TN_IAC;
+            break;
+        case TN_IAC:
+            tn_sb_left = TN_SB_MAX;
+            tn_state = c >= 0xFB && c <= 0xFE ? TN_OPT : (c == 0xFA ? TN_SB : TN_DATA);
+            break;
+        case TN_OPT:
+            tn_state = TN_DATA;
+            break;
+        default:                            /* TN_SB, TN_SB_IAC */
+            if(tn_state == TN_SB_IAC && c == 0xF0)
+                tn_state = TN_DATA;
+            else
+                tn_state = --tn_sb_left == 0 ? TN_DATA : (c == 0xFF ? TN_SB_IAC : TN_SB);
+            break;
+    }
+    return true;
+}
+
 static void rx_byte (uint8_t data)
 {
-    if(data == 0x06) {          // ^F: request clean shutdown
-        driver_request_exit();
+    if(listen_fd >= 0 && telnet_drop(data))
+        return;
+
+    /* ^F asks for a clean exit on stdio only. Over TCP it is a control
+     * byte with no meaning, dropped as upstream drops one: a client on
+     * the network does not restart the controller. */
+    if(data == 0x06) {
+        if(listen_fd < 0)
+            driver_request_exit();
         return;
     }
 
@@ -467,7 +585,17 @@ static status_code_t inject_status_message (status_code_t status)
         gc_state.last_error = Status_OK;
         return status;
     }
-    return status_message_chain(status);
+    status = status_message_chain(status);
+    /* The core holds a line's error against every later G-code line
+     * until an empty line, a $ command's own error included. A $ command
+     * is the operator's, not part of a stream: answered, its error is not
+     * held, so a refused jog or $H does not fail the next job's first
+     * line. A G-code line's error stays held. */
+    if(sender_line_dollar) {
+        sender_line_dollar = false;
+        gc_state.last_error = Status_OK;
+    }
+    return status;
 }
 
 /* The core puts its own report handlers back at every soft reset and then
@@ -490,11 +618,6 @@ void serial_inject_init (serial_inject_done_ptr done)
         status_message_chain = grbl.report.status_message;
         grbl.report.status_message = inject_status_message;
     }
-}
-
-bool serial_inject_busy (void)
-{
-    return inj_active;
 }
 
 bool serial_inject_line (const char *line)
@@ -524,6 +647,11 @@ bool serial_inject_line (const char *line)
 void serial_hold_sender (bool hold)
 {
     hold_sender = hold;
+}
+
+bool serial_injected_line_runs (void)
+{
+    return inj_status_due;
 }
 
 bool serial_sender_midline (void)
@@ -640,6 +768,11 @@ double serial_sender_last_line (void)
     return sender_last_line;
 }
 
+bool serial_tx_blocked (void)
+{
+    return tx_blocked;
+}
+
 bool serial_rx_overflow_take (void)
 {
     bool was = rx_overrun;
@@ -682,6 +815,7 @@ static void rx_poll (void)
             /* What was still queued for the sender before is not the
              * newcomer's: its first line is its welcome. */
             txbuffer.tail = txbuffer.head;
+            tn_state = TN_DATA;             /* a new client's negotiation starts afresh */
             keepalive(fd);
             client_loopback = peer_loopback(&sa);
             client_peer[0] = '\0';

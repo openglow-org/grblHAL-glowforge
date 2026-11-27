@@ -72,24 +72,25 @@ static void print_usage (const char *badarg)
       "\n"
       "  Environment:\n"
       "    GFSINK           : pulse device (/dev/glowforge). Unset = null-sink mode.\n"
-      "    GFSINK_RATE      : machine tick Hz override (default: the XY microstep mode's, 28160 at\n"
-      "                       x8, 56320 at x16, 112640 at x32; xy_microsteps in the config file).\n"
-      "    GFSINK_DEPTH_MS  : stream queue depth = feed-hold latency (default 200).\n"
-      "    GFSINK_LEAD_MS   : producer lead over the ship cursor (2-10, default 10).\n"
-      "    GFSINK_DUMP      : mirror the shipped pulse stream to this file (debug).\n"
       "    GFSINK_ATTR_LOG  : null-sink only: log the sysfs writes the hardware would get.\n"
-      "    GFHOME_CONF      : homing config file (default /data/forgefirm/forgefirm.conf).\n"
       "    FFLOG_LEVEL      : log level override (off|error|warning|notice|info|debug);\n"
       "                       default from /data/forgefirm/forgefirm.conf (log_grblhal_*).\n"
       "    FFLOG_STDERR     : 1 = echo log lines to stderr (automatic on a terminal).\n"
       "    GF_PULSE_FD      : an inherited pulse-device fd (set by the forgectrl broker).\n"
       "    FORGECTRL_PORT   : the cooling engine's HTTP port (default 80).\n"
-      "  Test hooks, honored only without GFSINK (a null-sink run): GF_SWITCH_DEV,\n"
-      "  GF_SWITCH_FILE, GF_VERDICT_FILE, GF_STATE_DIR (default /run/forgefirm), and\n"
-      "  the config keys laser_power_model, laser_floor_analog, gfcloud_home_cmd.\n"
+      "  Test hooks, honored only without GFSINK (a null-sink run):\n"
+      "    GFSINK_RATE      : machine tick Hz override (default: the XY microstep mode's, 28160 at\n"
+      "                       x8, 56320 at x16, 112640 at x32; xy_microsteps in the config file).\n"
+      "    GFSINK_DEPTH_MS  : stream queue depth = feed-hold latency (default 200).\n"
+      "    GFSINK_LEAD_MS   : producer lead over the ship cursor (2-10, default 10).\n"
+      "    GFSINK_DUMP      : mirror the shipped pulse stream to this file (debug).\n"
+      "    GFHOME_CONF      : config file (default /data/forgefirm/forgefirm.conf).\n"
+      "    GF_SWITCH_DEV, GF_SWITCH_FILE, GF_VERDICT_FILE, GF_STATE_DIR (default\n"
+      "    /run/forgefirm), and the config keys laser_power_model, laser_floor_analog,\n"
+      "    gfcloud_home_cmd.\n"
       "\n"
-      "  ^F shuts down cleanly once motion is done; SIGINT/SIGTERM stop motion\n"
-      "  (controlled deceleration, laser latch relocked) and then exit.\n"
+      "  SIGINT/SIGTERM, and ^F on stdio (not over TCP), stop motion (controlled\n"
+      "  deceleration, laser latch relocked) and then exit.\n"
       "\n",
       progname);
 }
@@ -113,14 +114,11 @@ static void print_version (void)
  * three the supervisor sets on every spawn (GFSINK, GF_PULSE_FD and
  * GF_REPORT_SECRET) and the test hooks below: the start notice names the
  * ones that are set (names only), and serial_test holds this list to the
- * sources. They are the stream's bench and harness knobs, the log's, the
- * cooling client's port, and the paths a host test moves; nothing on a
- * machine sets one. */
+ * sources. They are the null sink's harness knobs, the log's and the
+ * cooling client's port; nothing on a machine sets one. */
 static const char *const ENV_OVERRIDES[] = {
     "FFLOG_CONF", "FFLOG_LEVEL", "FFLOG_SOCK", "FFLOG_STDERR", "FORGECTRL_PORT",
-    "GFHOME_CONF", "GFSINK_ATTR_LOG", "GFSINK_DEPTH_MS", "GFSINK_DUMP",
-    "GFSINK_LATCH_LOG", "GFSINK_LEAD_MS", "GFSINK_RATE", "GFSINK_STALL_MS",
-    "GFSINK_WRITE_STALL_MS",
+    "GFSINK_ATTR_LOG", "GFSINK_DRAIN_MS", "GFSINK_STALL_MS", "GFSINK_WRITE_STALL_MS",
 };
 
 /* The test hooks, which the sources read only through gfio_test_hook. The
@@ -129,7 +127,8 @@ static const char *const ENV_OVERRIDES[] = {
  * serial_test holds this list to the sources too. */
 static const char *const TEST_HOOKS[] = {
     "GF_LED_ROOT", "GF_STATE_DIR", "GF_SWITCH_DEV", "GF_SWITCH_FILE", "GF_VERDICT_FILE",
-    "GFSINK_PROTO_STALL_MS",
+    "GFHOME_CONF", "GFSINK_DEPTH_MS", "GFSINK_DUMP", "GFSINK_LATCH_LOG", "GFSINK_LEAD_MS",
+    "GFSINK_PROTO_STALL_MS", "GFSINK_RATE",
 };
 
 /* Adds a name to the notice line: false when the line has no room. */
@@ -251,7 +250,10 @@ int main (int argc, char *argv[])
         fflog(LOG_ERR, "mlockall unavailable: %s (running unlocked)",
               strerror(errno));
 
-    platform_init();
+    /* Stdin is the stream in stdio mode only: port mode never reads it, and
+     * an inherited stdin's flags are not this process's to change. */
+    if(!port)
+        platform_init();
 
     if(port) {
 

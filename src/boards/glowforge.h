@@ -12,7 +12,8 @@
   and the factory pulse streams analyzed with
   forgefirm/scripts/bench/puls_profile.py:
   - XY: 0.15 mm per full step; 53.333 usteps/mm at x8 microstepping.
-  - Z: 0.70612 mm per full step, driven in half-steps (0.3531 mm) -> 2.832 half-steps/mm, ~10.6 mm travel.
+  - Z: the lens screw, driven in half-steps: 36 over 12.32 mm of travel, 2.922 half-steps/mm
+    (DEFAULT_Z_STEPS_PER_MM and DEFAULT_Z_MAX_TRAVEL below).
   - Travel moves peak 202 mm/s vector with ~700 mm/s2 ramps on v2.6.0
     factory firmware (header HAxr=132/HAyr=112/HAar=133 at ~5.3 mm/s2 per
     unit; the 2018 firmware ramped at ~1000, so 700/590 is conservative).

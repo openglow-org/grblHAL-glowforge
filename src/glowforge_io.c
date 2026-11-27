@@ -59,7 +59,7 @@ int gfio_wr_attr (const char *attr, const char *val)
     if(!gfio_hw) {
         const char *log = getenv("GFSINK_ATTR_LOG");
         if(log != NULL && *log != '\0') {
-            FILE *f = fopen(log, "a");
+            FILE *f = fopen(log, "ae");
             if(f) {
                 fprintf(f, "%s %s\n", attr, val);
                 fclose(f);
@@ -220,17 +220,13 @@ bool gfio_analog_config (void)
     return ok;
 }
 
-/* Written on the protocol thread, read by the shipper's hold drop. */
+/* Written on the protocol thread, read by the run and hold current writes
+ * below (the shipper's hold drop among them). */
 static _Atomic bool xy_released = false;
 
 void gfio_xy_released_set (bool released)
 {
     xy_released = released;
-}
-
-bool gfio_xy_released (void)
-{
-    return xy_released;
 }
 
 /* A failed current write is named once per episode, X and Y (the PIC) and
@@ -272,9 +268,10 @@ bool gfio_currents_hold (void)
 
 #define CONF_DEFAULT "/data/forgefirm/forgefirm.conf"
 
+/* GFHOME_CONF moves it, a test hook (null-sink runs only). */
 static const char *conf_path (void)
 {
-    const char *p = getenv("GFHOME_CONF");
+    const char *p = gfio_test_hook("GFHOME_CONF");
     return (p && *p) ? p : CONF_DEFAULT;
 }
 
@@ -300,7 +297,7 @@ static void conf_refuse (const char *key, size_t have, size_t room)
 
 int gfio_conf_read (const char *key, char *val, size_t len)
 {
-    FILE *f = fopen(conf_path(), "r");
+    FILE *f = fopen(conf_path(), "re");
     if(f == NULL)
         return -1;
 

@@ -69,6 +69,11 @@ bool gflaser_arming (void);
 // nothing changes, outside an arm.
 bool gflaser_feed_hold_cancels_arm (void);
 
+// The receive ring overran while an arm waits: the arm is refused (the
+// latch relocked, the alarm, the reset) with its own words. False, and
+// nothing changes, outside an arm.
+bool gflaser_overrun_cancels_arm (void);
+
 // A feed hold byte from the sender that goes on to the core: in a held
 // job it withdraws a cycle start still pending, so the hold wins, and a
 // hold the cooling client took becomes the operator's.

@@ -74,9 +74,12 @@
   nothing here; the core's e_stop signal is not wired to anything on this
   hardware.
 
-  Bit 6 (interlock latch tripped) is deliberately not gated on: its resting
-  state on a healthy machine is not characterized, and a false assertion would
-  wedge every job. The hardware chain enforces it regardless.
+  Bit 6 (the interlock latch) is not gated on: the kernel module holds the
+  INTERLOCK_RESET line that sets it while bit 5 (the interlock loop) reads
+  open, from probe until the switch device attaches, and when that device
+  goes away; once a closed loop releases the line, the latch clears
+  through its own reset (kernel-module.md, "Interlock latch drive"). The
+  hardware chain enforces it regardless.
 
   The device is the gpio-keys node the device tree names "switches". A
   device at that path that does not report that name is not the
@@ -191,6 +194,11 @@ bool gfsw_cancel_pending (void)
     return cancel_state == Cancel_WaitDrain || cancel_state == Cancel_ResetSent;
 }
 
+bool gfsw_cancel_running (void)
+{
+    return cancel_state != Cancel_None;
+}
+
 /* Reads the raw EV_SW word (EVIOCGSW layout, SW_BYTES bytes). Returns
    false when there is no switch source or it cannot be read right now;
    each caller bounds how long it tolerates that (the poll: three failed
@@ -204,7 +212,7 @@ bool gfsw_read_raw (uint8_t *sw)
 
     if(fake_path) {
         char buf[32] = "";
-        FILE *f = fopen(fake_path, "r");
+        FILE *f = fopen(fake_path, "re");
         if(f == NULL)
             return false;
         bool ok = fgets(buf, sizeof(buf), f) != NULL;

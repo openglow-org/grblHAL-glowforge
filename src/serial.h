@@ -44,6 +44,11 @@ double serial_client_since (void);
 // and aborts the job (protocol thread).
 bool serial_rx_overflow_take (void);
 
+// A write is waiting on a full TX ring: the core's report functions are
+// mid-output from their static buffers, and a render of another report
+// now would overwrite what the waiting write has still to send.
+bool serial_tx_blocked (void);
+
 // --- line multiplexing, for the controller port (ctlport.c) -------------
 //
 // The core reads one stream. A second source of lines shares it by
@@ -65,13 +70,16 @@ void serial_inject_init (serial_inject_done_ptr done);
 // False, with nothing queued: the sender is in the middle of a line, an
 // injected line is still in flight, or the ring lacks the room.
 bool serial_inject_line (const char *line);
-bool serial_inject_busy (void);
 
 // The read gate. While held, the core is handed no sender byte: the bytes
 // stay in the ring, unread and unanswered, until the gate opens. An
 // injected line behind them waits with them, and a cancel (ASCII_CAN)
 // always passes.
 void serial_hold_sender (bool hold);
+
+// The line the core runs now is the injected one: all of its bytes are
+// read and its status is not out yet.
+bool serial_injected_line_runs (void);
 
 // Sender bytes are waiting in the ring, and the CLOCK_MONOTONIC time the
 // sender last completed a line (0 when it never has).

@@ -49,7 +49,7 @@ bool set_eeprom_name (const char *name)
 static FILE *eeprom_create_empty_file (void)
 {
     int i;
-    FILE* fp = fopen(eeprom_file, "w+b");
+    FILE* fp = fopen(eeprom_file, "w+be");
 
     if (fp) {
         for(i = 0; i < MAX_EEPROM_SIZE; i++)
@@ -76,7 +76,7 @@ static FILE *eeprom_fp (void)
 
     if (!EEPROM_FP && !tried) {
         tried = 1;
-        EEPROM_FP = fopen(eeprom_file, "r+b");
+        EEPROM_FP = fopen(eeprom_file, "r+be");
         if (!EEPROM_FP) {
             EEPROM_FP = eeprom_create_empty_file();
         }
@@ -92,12 +92,29 @@ static FILE *eeprom_fp (void)
     return EEPROM_FP;
 }
 
-void eeprom_sync (void)
+bool eeprom_sync (void)
 {
-    if (EEPROM_FP) {
-        fflush(EEPROM_FP);
-        fsync(fileno(EEPROM_FP));
+    if (EEPROM_FP)
+        return fflush(EEPROM_FP) == 0 && fsync(fileno(EEPROM_FP)) == 0;
+    return true;
+}
+
+// A block in one write. False when any of it did not reach the file; the
+// RAM fallback takes it whole.
+bool eeprom_write_block (uint32_t addr, const uint8_t *data, uint32_t size)
+{
+    FILE* fp = eeprom_fp();
+
+    if (addr >= MAX_EEPROM_SIZE || size > MAX_EEPROM_SIZE - addr)
+        return false;
+
+    if (!fp) {
+        if (eeprom_volatile)
+            memcpy(eeprom_ram + addr, data, size);
+        return eeprom_volatile;
     }
+
+    return fseek(fp, addr, SEEK_SET) == 0 && fwrite(data, 1, size, fp) == size;
 }
 
 void eeprom_close (void)

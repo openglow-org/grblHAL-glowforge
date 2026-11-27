@@ -44,6 +44,11 @@ bool gfsw_available (void);
    counted). A resume there is dropped (gflaser_resume_gate). */
 bool gfsw_cancel_pending (void);
 
+/* True while the lid policy's cancel runs at all: from the cancel until
+   the return to the job start is back at Idle (or the cancel ends another
+   way). The sender's lines are refused there (serial.c). */
+bool gfsw_cancel_running (void);
+
 /* Raw EV_SW word (SW_BYTES bytes, EVIOCGSW layout); false = no source or
    unreadable right now (keep the previous state). */
 bool gfsw_read_raw (uint8_t *sw);

@@ -18,8 +18,14 @@
     CRITICAL is the fail tier (the laser module is told to end the job),
     and every other fire_ok=false verdict, and a stale one, is the pause
     tier (the job is held, said once, and the latch is never written);
-  - a verdict stamped ahead of the reader's clock is no verdict, as a
-    stale one is: fire stays blocked and the job is held;
+  - a verdict stamped ahead of the reader's clock, or stamped NaN, is no
+    verdict, as a stale one is: fire stays blocked and the job is held;
+  - a document without its closing brace is no verdict (the cache
+    stands), and an absent fire_ok blocks and an absent hold holds;
+  - inside the window a verdict that blocks fire holds the cycle whether
+    or not it asks for the hold, and a jog under a holding verdict is
+    canceled and said once, as is one under a stale verdict with the
+    window open or M8 on;
   - the freshness deadline never wraps: one 2^31 ms in the past is stale,
     and before the first verdict nothing is fresh at any uptime, one in
     [2^31, 2^32) ms included (the client's clock is moved on there);
@@ -37,14 +43,16 @@
   - the per-tick gate's input is the verdict's own fire_ok, without the
     engine's acknowledgment of the window, which gfcool_fire_ok() still
     waits on;
-  - GF_VERDICT_FILE moves the verdict file only in a null-sink run: with
-    GFSINK set the client reads the engine's file;
   - the acknowledgment is the window's own: a change of the window clears
     it at once, and a verdict read gives it again only when it began after
     the engine answered that window's report (its 200; a refused report
     answers only a harness that publishes its own verdicts);
-  - no report answered for 3 s reads as a stale reporter.
+  - no report answered for 3 s reads as a stale reporter, and an episode
+    of unanswered reports is logged once at its start and once at its end;
+  - a report secret that is not 32 hex digits is dropped and said once.
 */
+#include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -78,7 +86,16 @@ int  gfio_wr_attr (const char *attr, const char *val)
     wr_n++;
     return 0;
 }
-void fflog (int prio, const char *fmt, ...) { (void)prio; (void)fmt; }
+/* Log lines the test's own thread makes (the reporter thread's are not
+   counted: it sends on its own clock). */
+static pthread_t main_tid;
+static int main_logs;
+void fflog (int prio, const char *fmt, ...)
+{
+    (void)prio; (void)fmt;
+    if(pthread_equal(pthread_self(), main_tid))
+        main_logs++;
+}
 
 /* The client's clock, and the test's: CLOCK_MONOTONIC moved on by
    clock_offset_ms, so a case can stand at an uptime the host does not
@@ -181,6 +198,21 @@ static void publish (bool fire_ok, const char *name, bool hold, bool resume_ok,
         atomic_store(&v_fresh_until_ms, mono_ms64() - 1);
 }
 
+/* Publish a document the engine never would: `rest` follows a fresh
+   ts_mono, and the case writes the closing brace or leaves it out. */
+static void publish_raw (const char *rest)
+{
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", verdict_path);
+    FILE *f = fopen(tmp, "w");
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    fprintf(f, "{\"seq\":1,\"ts_mono\":%.3f,%s\n", (double)ts.tv_sec + ts.tv_nsec / 1e9 - 0.001, rest);
+    fclose(f);
+    rename(tmp, verdict_path);
+    next_verdict_ms = mono_ms();
+}
+
 /* A cut in progress: the job in its cycle, seen once under a clean
    verdict, as every running cut has been before a verdict turns on it. */
 static void cut_in_progress (void)
@@ -206,6 +238,16 @@ static bool wrote (const char *what)
     return false;
 }
 
+/* Any write of the attribute, whatever its value. */
+static bool wrote_attr (const char *attr)
+{
+    size_t n = strlen(attr);
+    for(int i = 0; i < wr_n && i < 32; i++)
+        if(!strncmp(wr_log[i], attr, n) && wr_log[i][n] == '=')
+            return true;
+    return false;
+}
+
 static void reset_state (void)
 {
     fail_calls = 0;
@@ -218,7 +260,7 @@ static void reset_state (void)
     armed_val = false;
     hold_ours = hold_asked = hold_refused = cycle_ok = op_held = false;
     hold_misses = 0;
-    rehold_said = stale_warned = fallback_done = pause_said = false;
+    rehold_said = stale_warned = fallback_done = pause_said = jog_warned = false;
     atomic_store(&decel_lit, false);
     laser_on_window = false;
     coolant_reported.flood = Off;
@@ -237,19 +279,17 @@ int main (void)
     close(fd);
     setenv("GF_VERDICT_FILE", verdict_path, 1);
     setenv("FORGECTRL_PORT", "1", 1);   /* the reporter's POSTs fail fast */
+    setenv("GF_REPORT_SECRET", "not-a-secret", 1);
+    main_tid = pthread_self();
 
-    printf("the verdict file that GF_VERDICT_FILE names, honored only in a null-sink run:\n");
-
-    /* On a machine the supervisor sets GFSINK, and the client reads the
-       engine's file whatever GF_VERDICT_FILE names. Each init starts a
-       reporter; both send to a port that refuses at once. */
-    setenv("GFSINK", "/dev/glowforge", 1);
+    /* A null-sink run: the cases below publish to verdict_path (the test
+       hook's gate is xy_scale_test's; the reporter sends to a port that
+       refuses at once). A malformed report secret is dropped and said,
+       never kept. */
+    int logs0 = main_logs;
     gfcool_init();
-    CHECK(!strcmp(verdict_file, VERDICT_FILE), "with GFSINK set, the client reads the engine's verdict file");
-    CHECK(!harness_engine && !report_answered(true, NULL, 0),
-          "with GFSINK set, a refused report answers nothing");
-    unsetenv("GFSINK");
-    gfcool_init();                      /* a null-sink run: the cases below publish to verdict_path */
+    CHECK(report_secret[0] == '\0' && main_logs == logs0 + 1 && getenv("GF_REPORT_SECRET") == NULL,
+          "a malformed report secret is dropped, said once, and out of the environment");
 
     printf("the armed bit is reported on every change:\n");
 
@@ -278,6 +318,30 @@ int main (void)
     publish(true, "OK", false, true, true, 3.0);
     verdict_read();
     CHECK(!gfcool_verdict_fire_ok(), "a stale verdict is no verdict");
+    reset_state();
+    publish(true, "OK", false, true, true, NAN);
+    verdict_read();
+    CHECK(!gfcool_verdict_fire_ok(), "a verdict stamped NaN is no verdict");
+
+    printf("a document the engine never writes:\n");
+
+    /* A body without its closing brace is a torn or oversized read: the
+       cache keeps the verdict it had. */
+    reset_state();
+    publish(true, "OK", false, true, true, 0.0);
+    verdict_read();
+    publish_raw("\"fire_ok\":false,\"verdict\":\"OVERTEMP\",\"hold\":true");
+    verdict_read();
+    CHECK(gfcool_verdict_fire_ok() && !atomic_load(&v_hold),
+          "a document without its closing brace is no verdict: the cache stands");
+    /* An absent key takes the safe side: no fire_ok blocks, no hold holds. */
+    reset_state();
+    publish_raw("\"verdict\":\"OK\",\"hold\":false,\"resume_ok\":true,\"armed\":true}");
+    verdict_read();
+    CHECK(!gfcool_verdict_fire_ok(), "a verdict without fire_ok blocks fire");
+    publish_raw("\"fire_ok\":true,\"verdict\":\"OK\",\"resume_ok\":true,\"armed\":true}");
+    verdict_read();
+    CHECK(atomic_load(&v_hold), "a verdict without hold holds");
 
     printf("the tiers inside an open window:\n");
 
@@ -721,7 +785,7 @@ int main (void)
     CHECK(!gfcool_hold_stands(), "a stale verdict is not");
 
     /* A stale verdict inside the window is the pause tier, with the
-       fallback airflow once and the heater off. */
+       fallback airflow once. */
     reset_state();
     armed_val = true;
     laser_on_window = true;
@@ -730,9 +794,9 @@ int main (void)
     gfcool_poll();
     CHECK(fail_calls == 0 && pause_said, "a stale verdict inside the window is the pause tier");
     CHECK(enqueued(CMD_FEED_HOLD), "a stale verdict holds the job");
-    CHECK(wrote("thermal/heater_pwm=0") && wrote("thermal/exhaust_pwm=" FB_EXHAUST),
-          "a stale verdict writes the fallback airflow and the heater off");
+    CHECK(wrote("thermal/exhaust_pwm=" FB_EXHAUST), "a stale verdict writes the fallback airflow");
     CHECK(!wrote("cnc/laser_latch=1"), "a stale verdict writes no latch");
+    CHECK(!wrote_attr("thermal/heater_pwm"), "a stale verdict writes no heater duty");
     /* The engine returns clean: the job resumes. */
     cur_state = STATE_HOLD;
     sys.holding_state = Hold_Complete;
@@ -837,6 +901,46 @@ int main (void)
     gfcool_poll();
     CHECK(fail_calls == 0 && !pause_said && !hold_ours, "a blocking verdict outside the window is neither tier");
 
+    /* Inside the window a verdict that blocks fire holds the cycle
+       whether or not it asks for the hold. */
+    reset_state();
+    armed_val = true;
+    laser_on_window = true;
+    cut_in_progress();
+    ncmds = 0;
+    publish(false, "SENSOR", false, false, true, 0.0);
+    gfcool_poll();
+    CHECK(enqueued(CMD_FEED_HOLD), "a verdict that blocks fire without asking for the hold holds the cycle");
+
+    /* A jog under a holding verdict is canceled (grblHAL holds no jog),
+       and said once. */
+    reset_state();
+    cur_state = STATE_JOG;
+    publish(false, "SENSOR", true, false, false, 0.0);
+    gfcool_poll();
+    bool jog_canceled = enqueued(CMD_JOG_CANCEL);
+    publish(false, "SENSOR", true, false, false, 0.0);
+    gfcool_poll();
+    const char *first = strstr(all_messages, "jog canceled on the cooling verdict");
+    CHECK(jog_canceled && first != NULL && strstr(first + 1, "jog canceled on the cooling verdict") == NULL,
+          "a jog under a holding verdict is canceled, and said once");
+
+    /* So is a jog under a stale verdict, with the window open or M8 on:
+       the cooling service is lost. */
+    reset_state();
+    laser_on_window = true;
+    cur_state = STATE_JOG;
+    publish(true, "OK", false, true, true, 3.0);
+    gfcool_poll();
+    CHECK(enqueued(CMD_JOG_CANCEL), "a jog under a stale verdict is canceled");
+    reset_state();
+    coolant_reported.flood = On;        /* M8 on, no window */
+    cur_state = STATE_JOG;
+    publish(true, "OK", false, true, true, 3.0);
+    gfcool_poll();
+    CHECK(enqueued(CMD_JOG_CANCEL), "a jog under a stale verdict with M8 on and no window is canceled");
+    coolant_reported.flood = Off;
+
     printf("the freshness deadline at any distance and any uptime:\n");
 
     /* The client's clock stands at an uptime in [2^31, 2^32) ms (mod
@@ -897,6 +1001,19 @@ int main (void)
           "a refused report answers the harness that publishes its own verdicts");
     harness_engine = false;
     CHECK(!report_answered(true, NULL, 0), "and nothing else");
+    {
+        /* An episode of unanswered reports is logged once at its start and
+           once at its end. */
+        bool unanswered = false;
+        int l0 = main_logs;
+        report_note(&unanswered, false, false, "HTTP/1.1 403 Forbidden\r\n", 24);
+        report_note(&unanswered, false, true, NULL, 0);
+        int during = main_logs - l0;
+        report_note(&unanswered, true, false, "HTTP/1.1 200 OK\r\n", 17);
+        report_note(&unanswered, true, false, "HTTP/1.1 200 OK\r\n", 17);
+        CHECK(during == 1 && main_logs == l0 + 2,
+              "unanswered reports are logged once at the episode's start and once at its end");
+    }
     {
         struct timespec settle = { 0, 100 * 1000000L };
         nanosleep(&settle, NULL);       /* a send already under way ends */

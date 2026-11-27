@@ -36,6 +36,9 @@
 
   The directory is /run/forgefirm. In a null-sink run GF_STATE_DIR, a
   test hook, moves it, so the host harnesses can point it at a workdir.
+  A write that fails (a full tmpfs, no descriptor left) is logged once
+  and retried on the heartbeat until one succeeds, which is logged too:
+  the reader judges the file by its ts_mono meanwhile.
 
   grblHAL is free software: you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -52,6 +55,7 @@
 #include "glowforge_io.h"
 #include "glowforge_laser.h"
 #include "serial.h"
+#include "fflog.h"
 
 #include "grbl/hal.h"
 #include "grbl/report.h"
@@ -59,17 +63,23 @@
 #include "grbl/state_machine.h"
 #include "grbl/system.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #define STATE_DIR_DEFAULT "/run/forgefirm"
 #define HEARTBEAT_S 5.0
 
 static char state_dir[128];
 static bool active = false;
+static bool failing;                /* the last pass failed a write: retried on the heartbeat */
+static double retry_at;
+static const char *fail_name;       /* the file and the error of the pass that failed */
+static int fail_errno;
 static bool settings_dirty = true;
 static char last_state[704];        /* the state JSON minus ts_mono */
 static double next_heartbeat;
@@ -97,22 +107,26 @@ static void cap_write (const char *s)
     cap_buf[cap_len] = '\0';
 }
 
-/* Atomic publish: write whole, rename into place. A failure disables
- * the module for the session rather than retrying every tick. */
-static void write_file (const char *name, const char *body, size_t len)
+/* Atomic publish: write whole, rename into place. A failure is noted
+ * (the file, errno) for gfstatus_poll, which logs it and retries on the
+ * heartbeat rather than every tick. */
+static bool write_file (const char *name, const char *body, size_t len)
 {
     char path[192], tmp[200];
     snprintf(path, sizeof(path), "%s/%s", state_dir, name);
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
-    if(f == NULL) {
-        active = false;
-        return;
-    }
-    bool ok = fwrite(body, 1, len, f) == len;
-    ok = fclose(f) == 0 && ok;
-    if(!ok || rename(tmp, path) != 0)
-        active = false;
+    FILE *f = fopen(tmp, "we");
+    if(f != NULL) {
+        bool ok = fwrite(body, 1, len, f) == len;
+        ok = fclose(f) == 0 && ok;
+        if(ok && rename(tmp, path) == 0)
+            return true;
+        fail_errno = errno;
+        unlink(tmp);
+    } else
+        fail_errno = errno;
+    fail_name = name;
+    return false;
 }
 
 static const char *state_name (sys_state_t st)
@@ -136,7 +150,7 @@ static const char *state_name (sys_state_t st)
 /* The settings file: the $$ view through the core's own reporter. The
  * report writes through hal.stream.write; swap it for the capture and
  * restore (the same redirection fs_ram uses for its settings dump). */
-static void publish_settings (void)
+static bool publish_settings (void)
 {
     stream_write_ptr saved = hal.stream.write;
     cap_len = 0;
@@ -144,13 +158,14 @@ static void publish_settings (void)
     hal.stream.write = cap_write;
     report_grbl_settings(true, NULL);
     hal.stream.write = saved;
-    write_file("grbl.settings", cap_buf, cap_len);
+    return write_file("grbl.settings", cap_buf, cap_len);
 }
 
 /* The state JSON. Rendered without ts_mono first so an unchanged state
  * costs a compare, not a write; the heartbeat rewrites it with a fresh
- * timestamp so the reader's age stays meaningful. */
-static void publish_state (bool force)
+ * timestamp so the reader's age stays meaningful. False only when the
+ * write failed; the next call then renders and writes again. */
+static bool publish_state (bool force)
 {
     /* The render costs a modal report and a JSON body; it runs only when
      * something cheap to read has changed, or the heartbeat is due. */
@@ -173,7 +188,7 @@ static void publish_state (bool force)
                    (int)sys.override.feed_rate != seen.feed ||
                    (int)sys.override.rapid_rate != seen.rapid;
     if(!changed && mono_s() < next_heartbeat)
-        return;
+        return true;
     seen.state = st_now;
     seen.alarm = (uint8_t)sys.alarm;
     seen.alarm3 = gflaser_alarm3_count();
@@ -223,13 +238,17 @@ static void publish_state (bool force)
 
     double now = mono_s();
     if(!force && strcmp(body, last_state) == 0 && now < next_heartbeat)
-        return;
+        return true;
     strcpy(last_state, body);
     next_heartbeat = now + HEARTBEAT_S;
 
     char out[sizeof(body) + 48];
     int len = snprintf(out, sizeof(out), "{\"ts_mono\":%.3f,%s\n", now, body);
-    write_file("grbl.state", out, (size_t)len);
+    if(write_file("grbl.state", out, (size_t)len))
+        return true;
+    last_state[0] = '\0';
+    next_heartbeat = 0.0;
+    return false;
 }
 
 static void onSettingsChanged (settings_t *stg, settings_changed_flags_t changed)
@@ -242,7 +261,10 @@ static void onSettingsChanged (settings_t *stg, settings_changed_flags_t changed
 
 void gfstatus_poll (void)
 {
-    if(!active)
+    /* A poll that runs inside a write waiting on the TX ring (its blocking
+     * callback runs this hook) renders nothing: the core's reporters
+     * share static buffers with the line still being written. */
+    if(!active || serial_tx_blocked() || (failing && mono_s() < retry_at))
         return;
 
     /* The derived floor changes without a settings write (the spindle
@@ -253,11 +275,22 @@ void gfstatus_poll (void)
         settings_dirty = true;
     }
 
+    bool ok = true;
     if(settings_dirty) {
-        settings_dirty = false;
-        publish_settings();
+        settings_dirty = !publish_settings();
+        ok = !settings_dirty;
     }
-    publish_state(false);
+    ok = publish_state(false) && ok;
+
+    /* One line per episode, at its start and at its end. */
+    if(!ok && !failing)
+        fflog(LOG_ERR, "gfstatus: %s/%s not published (%s): retrying every %.0f s",
+              state_dir, fail_name, strerror(fail_errno), HEARTBEAT_S);
+    else if(ok && failing)
+        fflog(LOG_NOTICE, "gfstatus: the state files are published again");
+    failing = !ok;
+    if(failing)
+        retry_at = mono_s() + HEARTBEAT_S;
 }
 
 void gfstatus_init (void)

@@ -85,7 +85,6 @@ bool gfio_currents_hold (void);
 // no path through the scheme can energize a released gantry. Z is not
 // released. Setting it writes nothing by itself.
 void gfio_xy_released_set (bool released);
-bool gfio_xy_released (void);
 
 // The shared machine config /data/forgefirm/forgefirm.conf ("key = value" lines,
 // '#' comments; GFHOME_CONF overrides the path). Written by the
@@ -239,7 +238,9 @@ static inline bool gfio_motion_setting_refused (unsigned id, float value)
 // it reads. $110-$112 and $120-$122 are held inside their bounds
 // (gfio_rate_cap, gfio_accel_floor): a write past one is refused before
 // it is stored (driver.c), and a value that reached the settings all the
-// same (stored by an earlier firmware, or written by a G65 P1 line) is
+// same (stored by an earlier firmware, or by a $ line that writes the
+// setting's number another way, such as $0120=; driver.c refuses a G65 P1
+// write) is
 // held at the bound here, at the controller's start and on every write.
 // The core keeps the acceleration in mm/min^2. Returns the axes whose
 // max rate was held down under the tick's ceiling, for the caller to log.

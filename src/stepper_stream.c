@@ -11,7 +11,9 @@
   Y_STEP, bit3 Y_DIR (set = +Y), bit5 Z_STEP, bit6 Z_DIR (set = +Z, lens
   up); streaming=1 while live-feeding (underrun is fault-like), cleared
   before the terminal end-of-data; the fd stays open and flock'd for the
-  process lifetime (kernel dead man's switch).
+  process lifetime. Under forgectrl the fd is the broker's, inherited
+  (GF_PULSE_FD): the controller's exit is never the final close, and the
+  supervisor is the dead man for its writers (pulse-feeder-contract.md).
 
   Laser (bit 4 FIRE + bit-7 power bytes): the producer records power/
   fire transitions on the same tick grid as the steps (gf_stream_laser,
@@ -35,18 +37,21 @@
   The FIRE bit is a request, never a permission. The core's fire state
   (cur_fire) says what the job asked for; the fire gate says whether it
   may leave the process: the armed window AND the cooling verdict,
-  published by glowforge_laser.c and sampled by the shipper on every
-  tick. A gate that falls clears the fire state in flight and every
+  published by glowforge_laser.c from the protocol thread and sampled by
+  the shipper once per pass (SHIP_PERIOD_NS), for every tick that pass
+  ships. The gate follows the protocol thread's publication, not the
+  verdict's own deadline: a stalled protocol thread starves the segments
+  too, and the ring's depth bounds what still plays. A gate that falls
+  clears the fire state in flight and every
   queued fire-on, so fire returns only when the core asserts it again
   (the first segment after a hold does), never because the gate rose.
 
   The latch has an owner. Every cnc/laser_latch write in the process
   goes through gf_stream_laser_latch, which records which way this
-  process last wrote it. A run start relights (unlocks) only a lock this
-  process wrote inside an open window; a lock it did not write (the
-  supervisor's, or the controller's hold that the cooling engine's lock
-  takes with it) is never undone here: the job goes dark and the
-  verdict closes the window. The cooling engine locks through its own
+  process last wrote it. A run start writes no latch: a lock (this
+  process's, the supervisor's, or the controller's hold that the cooling
+  engine's lock takes with it) stays until the arm that opens the next
+  window unlocks it, and a job under it goes dark. The cooling engine locks through its own
   holder in the kernel, and while it holds, the kernel refuses every
   unlock from this process.
 
@@ -78,7 +83,11 @@
   NEVER calls core APIs; stream faults are surfaced through an atomic
   flag polled by the protocol thread's realtime hook. The shipper builds
   each chunk under gf.lock and writes it to the kernel with the lock
-  released, so a write that blocks never holds the producer. A producer
+  released, so a write that blocks never holds the producer. The one-byte
+  dark pads that end a stream dark (at its end, after a fault, after a
+  reset) are written under gf.lock: a full ring there is a kernel that has
+  stopped consuming, and the write's back-off bound (about 0.5 s) holds
+  the lock at most that long. A producer
   that falls behind real time has its late events clamped forward and
   counted, and once one axis has owed a full step in a stream its
   reference drops, X and Y's together or the lens's (steps can be lost
@@ -121,14 +130,16 @@
  * vfs.h. */
 #include <fcntl.h>
 
-/* Stream ring: 1 << 17 = 131072 machine ticks of headroom (4.6 s @ 28160).
- * With the producer wall-paced the lead over the shipped cursor stays near
- * the preload depth; the guard below is a second failsafe. */
+/* Stream ring: 1 << 17 = 131072 machine ticks of headroom (4.65 s at the
+ * x8 tick of 28160 Hz, 1.16 s at x32's 112640 Hz). With the producer
+ * wall-paced the lead over the shipped cursor stays near the preload
+ * depth; the guard below is a second failsafe. */
 #define RING_BITS 17
 #define RING_SIZE (1u << RING_BITS)
 #define RING_MASK (RING_SIZE - 1)
 
-/* Ship chunk: bounds write frequency (9.1 ms of stream @ 28160). Must be
+/* Ship chunk: the bytes of one write (9.1 ms of stream at the x8 tick,
+ * 2.3 ms at x32, where a 10 ms pass takes about five writes). Must be
  * well under the preload depth or the kernel starves between ships. */
 #define SHIP_CHUNK 256
 
@@ -361,26 +372,41 @@ static struct {
 static _Atomic bool armed = false;
 static _Atomic bool quit = false;
 static _Atomic bool fault_flag = false;
+/* The last stream fault's cause in plain words, a string literal, for the
+ * sender's message (gf_stream_fault_cause). */
+static const char *_Atomic fault_cause = NULL;
+
+static void raise_fault (const char *cause)
+{
+    atomic_store(&fault_cause, cause);
+    fault_flag = true;
+}
+
 /* Late events clamped outside an armed window that owed an axis a full
  * step: the GF_LATE_ references the protocol thread drops
  * (gf_stream_clamp_take). */
 static _Atomic uint8_t late_flags = 0;
 static _Atomic bool laser_armed = false;
-/* The per-tick fire gate (gf_stream_fire_gate): the armed window and
- * the cooling verdict, as glowforge_laser.c last published them. */
+/* The fire gate (gf_stream_fire_gate), sampled once per ship pass: the
+ * armed window and the cooling verdict, as glowforge_laser.c last
+ * published them. */
 static _Atomic bool fire_gate = false;
 
-/* Serializes every cnc/laser_latch write in this process. The shipper's
- * run-start relight decision (sample laser_armed, then unlock) must be
- * atomic against a concurrent disarm's lock, or the relight can re-open
- * a latch the disarm just closed while FIRE bytes still sit in the
- * ring. Leaf lock: never held while taking gf.lock or the core lock. */
+/* Serializes every cnc/laser_latch write in this process, and orders the
+ * shipper's run request against a reset's stop (reset_stop, below) and
+ * against a stream fault: the request is made only for a stream that has
+ * not failed, and gf.failed is read again behind a request that took, with
+ * a stop written behind the run when it is set (issue_run). The fault's
+ * writer does not take this lock: the producer never waits on the
+ * shipper's sysfs writes. Leaf lock: never held while taking gf.lock or
+ * the core lock. */
 static pthread_mutex_t latch_mx = PTHREAD_MUTEX_INITIALIZER;
 /* A reset has ordered the kernel stopped and the ring cleared, and the
  * clear has not run yet. Set under gf.lock before the reset writes its
  * stop; the stop and the shipper's run request are both written under
  * latch_mx, and the request is made only with this clear, so no run is
- * asked for behind a reset's stop. Cleared with the clear (pending_pass)
+ * asked for behind a reset's stop. A stream fault is ordered the same way,
+ * by gf.failed (latch_mx, above). Cleared with the clear (pending_pass)
  * and at a resume. */
 static _Atomic bool reset_stop = false;
 /* Which way this process last wrote the latch (under latch_mx). The
@@ -473,7 +499,7 @@ static void latch_fault (const char *msg)
     pthread_mutex_lock(&gf.lock);
     gf.failed = true;
     pthread_mutex_unlock(&gf.lock);
-    fault_flag = true;
+    raise_fault("the laser latch could not be written");
 }
 
 bool gf_stream_laser_latch (bool lock)
@@ -521,14 +547,29 @@ bool gf_stream_lit_ticks (uint32_t *lit)
 }
 
 /* Logging from the SCHED_FIFO shipper, or from under gf.lock: a raw
- * write(2) to stderr instead of stdio, so a real-time thread never
- * queues on the stdio FILE lock behind a normal-priority thread that is
- * mid-write to slow storage. */
+ * write(2) instead of stdio, so a real-time thread never queues on the
+ * stdio FILE lock behind a normal-priority thread that is mid-write to
+ * slow storage, and on a descriptor of its own that never blocks: under
+ * forgectrl stderr is the daemon's log relay, a pipe, and a relay that
+ * stops reading would otherwise park the thread on a full pipe. A line
+ * the pipe has no room for is dropped. rt_log_open reopens stderr for it
+ * (a pipe reopened this way is a new open file description, so stderr's
+ * own writers keep their blocking writes); a stderr that cannot be
+ * reopened (a socket) is written as it is. */
+static int rt_fd = STDERR_FILENO;
+
+static void rt_log_open (void)
+{
+    int fd = open("/proc/self/fd/2", O_WRONLY | O_APPEND | O_NONBLOCK | O_CLOEXEC);
+    if(fd >= 0)
+        rt_fd = fd;
+}
+
 static void rt_log (const char *msg)
 {
     size_t len = strlen(msg);
     while(len) {
-        ssize_t w = write(STDERR_FILENO, msg, len);
+        ssize_t w = write(rt_fd, msg, len);
         if(w < 0 && errno == EINTR)
             continue;
         if(w <= 0)
@@ -564,7 +605,7 @@ static int pulse_write (int fd, const unsigned char *buf, size_t len)
         }
         if(w < 0 && errno == EINTR)
             continue;
-        if(w < 0 && (errno == ENOMEM || errno == EAGAIN) &&
+        if(w < 0 && errno == ENOMEM &&
             ++backoffs <= PULSE_WRITE_BACKOFF_MAX) {
             if(backoffs % PULSE_WRITE_STATE_EVERY == 0) {
                 char state[16] = "";
@@ -589,9 +630,14 @@ static int pulse_write (int fd, const unsigned char *buf, size_t len)
  * second into a run: the scheduling stall that maps events behind the
  * ship cursor. GFSINK_WRITE_STALL_MS holds the null sink's write that
  * long once, the way a full kernel ring holds the real one: the
- * back-off the shipper must serve without gf.lock. */
+ * back-off the shipper must serve without gf.lock. GFSINK_DRAIN_MS
+ * gives the null sink a kernel that drains: it reads idle only once the
+ * wall clock has passed the due time of the last shipped byte, and that
+ * many milliseconds more, so a wait for the kernel's idle can be judged
+ * on the host. Unset, the null sink reads idle at once. */
 static uint32_t stall_ms, write_stall_ms;
 static bool stalled, write_stalled;
+static double sink_drain_s = -1.0;      /* < 0: no drain model */
 
 /* The sink's write: the pulse device, or the null sink (a no-op that
  * can stall once for the harness). Called without gf.lock. */
@@ -640,10 +686,12 @@ static bool clamp_locked (void)
     if(!gf.failed) {
         rt_log("gfstream: late events while the laser is armed - faulting the stream\n");
         gf.failed = true;
-        fault_flag = true;
+        raise_fault("late steps while the laser was armed");
         /* The bytes already in the kernel play on until it is told to
          * stop: the ramp starts here, the hook locks the latch, and the
-         * reset clears what the ramp did not reach. */
+         * reset clears what the ramp did not reach. The stream is marked
+         * failed before this stop is written: issue_run's stop behind a
+         * run request rests on that order. */
         if(gf.active)
             gfio_wr_attr("cnc/stop", "1");
     }
@@ -728,7 +776,7 @@ void gf_stream_pulse (uint8_t step_bits, uint8_t dir_bits)
         if(idx - gf.shipped >= RING_SIZE - 1) {
             rt_log("gfstream: ring overflow (producer runaway)\n");
             gf.failed = true;
-            fault_flag = true;
+            raise_fault("the step stream overflowed");
         } else {
             /* slots between produced and idx stay 0x00 (zeroed after ship) */
             gf.ring[idx & RING_MASK] = b;
@@ -830,6 +878,11 @@ void gf_stream_laser_model (uint32_t period_ticks, uint32_t min_ticks)
          * leads with cur_power until the commanded power lands, so it
          * must not carry the other model's number: lead dark instead. */
         gf.cur_power = 0;
+        /* And the next tick leads with the new model's duty, whether or
+         * not this run has sent one: the density model's full duty, or
+         * the analog model's zero, never the other model's byte still in
+         * force in the kernel. */
+        gf.power_sent = false;
     }
     gf.dith_period = period_ticks;
     gf.dith_min = min_ticks;
@@ -922,8 +975,14 @@ bool gf_stream_on_producer (void)
 bool gf_stream_kernel_idle (void)
 {
     char state[16] = "";
-    if(!gf.active)
-        return true;
+    if(!gf.active) {
+        if(sink_drain_s < 0.0)
+            return true;
+        pthread_mutex_lock(&gf.lock);
+        double due = gf.shipped ? gf.ship_t0 + (double)gf.shipped / gf.rate + sink_drain_s : 0.0;
+        pthread_mutex_unlock(&gf.lock);
+        return wall_s() >= due;
+    }
     if(gfio_rd_attr("cnc/state", state, sizeof(state)) != 0)
         return false;
     return strcmp(state, "idle") == 0;
@@ -975,7 +1034,7 @@ void gf_stream_wakeup (void)
         pthread_mutex_unlock(&gf.lock);
         if(report) {
             rt_log(refused);
-            fault_flag = true;
+            raise_fault("the stepper drivers did not take their settings");
         }
         return;
     }
@@ -1017,11 +1076,28 @@ void gf_stream_wakeup (void)
              * zero pads: the machine really was idle for that time. */
             uint64_t due_now = (uint64_t)((wall_s() - gf.ship_t0) * gf.rate) + gf.depth;
             if(due_now > gf.produced) {
-                gf.produced = due_now;
                 /* The machine was idle across the gap, so the pads must
                  * ship dark whatever state the ended cycle left behind
-                 * (belt and braces under the go_idle laser-off event). */
-                gf.cur_fire = false;
+                 * (belt and braces under the go_idle laser-off event).
+                 * The fire-off goes at the old stream's end, not at the
+                 * cursor: the shipper may not have played the ended
+                 * run's lit tail yet, and that tail ships as it was
+                 * made. */
+                if(gf.cur_fire || gf.lev_head != gf.lev_tail) {
+                    uint32_t pending = gf.lev_tail - gf.lev_head;
+                    struct laser_ev *t = pending ?
+                        &gf.lev[(gf.lev_tail - 1) & LEV_MASK] : NULL;
+                    if(t && (t->idx >= gf.produced || pending >= LEV_N))
+                        t->fire = false;    /* coalesce: the newest event wins */
+                    else {
+                        gf.lev[gf.lev_tail & LEV_MASK] = (struct laser_ev){
+                            .idx = gf.produced,
+                            .power = t ? t->power : gf.cur_power,
+                            .fire = false };
+                        gf.lev_tail++;
+                    }
+                }
+                gf.produced = due_now;
             }
         }
         gf.base = gf.produced;
@@ -1142,7 +1218,8 @@ static void *producer_thread (void *arg)
      * crowd the protocol thread; the kernel's RT throttle bounds the
      * flat-out catch-up path. Fall back silently without privileges. */
     struct sched_param sp = { .sched_priority = SCHED_PRIO_PRODUCER };
-    if(pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0)
+    bool fifo = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) == 0;
+    if(!fifo)
         rt_log("gfstream: producer SCHED_FIFO unavailable, using default scheduling\n");
 
     for(;;) {
@@ -1180,7 +1257,11 @@ static void *producer_thread (void *arg)
             gf_core_unlock();
 
             n_calls++;
-            double behind = (wall_s() - epoch) - vtime;
+            /* One clock read per callback serves the lateness and the
+             * pace below: on the board every clock read is a system
+             * call. */
+            double elapsed = wall_s() - epoch;
+            double behind = elapsed - vtime;
             if(behind > max_behind)
                 max_behind = behind;
 
@@ -1192,14 +1273,17 @@ static void *producer_thread (void *arg)
 
             /* Pace: keep virtual time within [wall, wall + slack] of the
              * wakeup epoch. Sleeps are sliced so disarm is noticed fast
-             * even inside a multi-second G4 tick. Yield when running flat
-             * out so the protocol thread gets lock windows (single core). */
-            if(vtime > (wall_s() - epoch) + gf.lead_s) {
+             * even inside a multi-second G4 tick. Running flat out under
+             * normal scheduling it yields, so the protocol thread gets
+             * lock windows; under SCHED_FIFO a yield reaches only a thread
+             * of the same priority, and none shares the producer's, so it
+             * makes none. */
+            if(vtime > elapsed + gf.lead_s) {
                 do {
                     slept++;
                     sleep_ns(PACE_SLICE_NS);
                 } while(armed && !quit && vtime > (wall_s() - epoch) + gf.lead_s);
-            } else
+            } else if(!fifo)
                 sched_yield();
         }
 
@@ -1243,8 +1327,8 @@ static void *producer_thread (void *arg)
  * recovered), 0 when the kernel is busy (the caller keeps the request
  * pending, and it ends with the stream), 2 when the kernel is idle with
  * nothing queued (everything was already consumed), 3 when a reset has
- * ordered its stop (no request is made), and -1 on a fault
- * (flagged). Called without gf.lock. */
+ * ordered its stop or the stream has failed (no request is made), and -1
+ * on a fault (flagged). Called without gf.lock. */
 static int issue_run (void)
 {
     char state[16] = "";
@@ -1252,30 +1336,18 @@ static int issue_run (void)
 
     /* The kernel parks the FIRE line Hi-Z at every run end (its
      * laser-safe stop) and restores the drive at the next run start by
-     * itself while the latch is unlocked. The relight here undoes only
-     * a lock THIS process wrote inside a still-open window; a latch
-     * this process believes unlocked is left alone, so a lock the
-     * cooling engine wrote is never re-opened by a run start (the job
-     * plays dark and the verdict closes the window). A lock this
-     * process wrote for the verdict's pause tier comes off only once
-     * the gate is open again. The armed check and the unlock are made
-     * atomic against a concurrent disarm by latch_mx (see
-     * gf_stream_laser_latch). An unlock that fails refuses the run:
-     * the hook disarms and alarms. */
+     * itself while the latch is unlocked. A run start writes no latch:
+     * a lock stays until the arm that opens the next window unlocks it. */
     pthread_mutex_lock(&latch_mx);
     /* A reset that has ordered its stop takes the bytes with it: no run
      * is asked for over them. The reset writes its stop under this same
      * lock, so a request made here is ahead of that stop, which then ends
-     * the run it started. */
-    if(atomic_load(&reset_stop)) {
+     * the run it started. A stream that has failed gets no run either:
+     * the fault's own stop (the armed clamp's) can have met the kernel
+     * idle and gone with nothing to stop. */
+    if(atomic_load(&reset_stop) || atomic_load(&gf.failed)) {
         pthread_mutex_unlock(&latch_mx);
         return 3;
-    }
-    bool relight = laser_armed && fire_gate && latch_locked_by_us;
-    if(relight && !latch_write_locked(false)) {
-        pthread_mutex_unlock(&latch_mx);
-        latch_fault("gfstream: laser latch unlock failed at a run start - refusing the run\n");
-        return -1;
     }
     bool retried = false;
     while(gfio_wr_attr("cnc/run", "1") != 0) {
@@ -1297,7 +1369,7 @@ static int issue_run (void)
             retried = true;
             rt_log("gfstream: kernel underrun; recovering - "
                    "position untrusted, re-home before an armed job\n");
-            gfhome_invalidate();
+            atomic_fetch_or(&late_flags, GF_UNTRUSTED);     /* the protocol thread drops it */
             gfio_wr_attr("cnc/stop", "1");
             continue;
         }
@@ -1315,7 +1387,7 @@ static int issue_run (void)
                            : "gfstream: kernel underrun while laser armed - failing safe\n");
             gfio_wr_attr("cnc/stop", "1");
             if(!atomic_exchange(&gf.failed, true))
-                fault_flag = true;
+                raise_fault("the kernel ran out of steps");
             rc = -1;
         } else if(strcmp(state, "running") == 0) {
             /* Busy: the kernel is still playing the previous stream's
@@ -1331,13 +1403,18 @@ static int issue_run (void)
             snprintf(msg, sizeof(msg), "gfstream: run refused (state=%s)\n", state);
             rt_log(msg);
             if(!atomic_exchange(&gf.failed, true))
-                fault_flag = true;
+                raise_fault("the kernel refused the run");
             rc = -1;
         }
         break;
     }
-    if(relight && !laser_armed)
-        latch_write_locked(true);   /* disarmed meanwhile - relock */
+    /* A fault that landed across a request that took: its writer does not
+     * take this lock, so the armed clamp's stop can have reached the
+     * kernel before the run, and gone. A stop goes in behind the run,
+     * which it then ends. A fault that lands after this read is after the
+     * run: the clamp's own stop ends it, as any fault's alarm reset does. */
+    if(rc == 1 && atomic_load(&gf.failed))
+        gfio_wr_attr("cnc/stop", "1");
     pthread_mutex_unlock(&latch_mx);
 
     return rc;
@@ -1430,7 +1507,7 @@ static int run_gate (uint32_t base, uint32_t written)
     pthread_mutex_unlock(&gf.lock);
     if(report) {
         rt_log(msg);
-        fault_flag = true;
+        raise_fault("the kernel's ring did not match this run");
     }
     return -1;
 }
@@ -1463,7 +1540,7 @@ static void clear_overdue (void)
     pthread_mutex_unlock(&gf.lock);
     if(report) {
         rt_log("gfstream: the clear after a reset cannot reach the kernel - no motion, alarming\n");
-        fault_flag = true;
+        raise_fault("the kernel could not be cleared after a reset");
     }
 }
 
@@ -1569,8 +1646,7 @@ static bool pending_pass (void)
      * still holds is that stop's residue, motion the core counted that
      * never played. A fault is the kernel's own. None of them gets a
      * run: a retry or a deferred start would replay the rest of the
-     * stream from a standstill at the full tick rate, and the run
-     * start's relight could undo a lock this process wrote. The rule is
+     * stream from a standstill at the full tick rate. The rule is
      * check_kernel_state's: alarm; the reset acknowledges the underrun
      * and clears the residue. Re-checked under the lock: a reset that
      * landed since the snapshot has dropped the request and owns the
@@ -1588,7 +1664,7 @@ static bool pending_pass (void)
         char msg[80];
         snprintf(msg, sizeof(msg), "gfstream: kernel %s under a pending run - alarming\n", state);
         rt_log(msg);
-        fault_flag = true;
+        raise_fault("the kernel stopped under a pending run");
     }
     return true;
 }
@@ -1657,9 +1733,10 @@ static void ship_pass (void)
                  * dark pad tick. */
                 unsigned char dark = 0x00;
                 if(gf.dump_fd >= 0 && write(gf.dump_fd, &dark, 1) < 0) { /* debug copy only */ }
-                /* The one write kept under gf.lock: a full ring at a
-                 * stream's end is a kernel that stopped consuming, and
-                 * the end-of-data backstop still lands if this does not. */
+                /* Under gf.lock, as the fault's and the reset's pads
+                 * are (the file's head): a full ring at a stream's end is
+                 * a kernel that stopped consuming, and the end-of-data
+                 * backstop still lands if this does not. */
                 if(gf.active && pulse_write(gf.fd, &dark, 1) < 0) {
                     char msg[96];
                     snprintf(msg, sizeof(msg), "gfstream: the dark pad did not land (%s); the "
@@ -1844,7 +1921,7 @@ static void ship_pass (void)
                      strerror(errno));
             rt_log(msg);
             gf.failed = true;
-            fault_flag = true;
+            raise_fault("a step write to the kernel failed");
             /* Part of the chunk can have landed, uncounted: the steps no
              * longer tell what the ring holds. */
             gf.base_valid = false;
@@ -1925,7 +2002,7 @@ static void ship_pass (void)
             pthread_mutex_unlock(&gf.lock);
             if(report) {
                 rt_log("gfstream: the run start found the stream's bytes gone - alarming\n");
-                fault_flag = true;
+                raise_fault("the run's bytes were gone at its start");
             }
         }
     }
@@ -1966,7 +2043,7 @@ static void check_kernel_state (void)
             char msg[64];
             snprintf(msg, sizeof(msg), "gfstream: kernel %s mid-run - alarming\n", state);
             rt_log(msg);
-            fault_flag = true;
+            raise_fault("the kernel stopped mid-run");
         }
     }
 }
@@ -2138,7 +2215,10 @@ void gf_stream_reset (void)
         gf.kernel_running = false;
         gf.run_pending = false;
         gf.clear_pending = true;
-        gf.hold_pending = false;
+        /* The fault left the motors at run current: the hold drop is owed
+         * once the kernel reads idle, as at a stream's end. */
+        gf.hold_pending = true;
+        gf.hold_poll_at = wall_s() + 0.2;
         drop_backlog_locked(NULL);
         gf.streaming = false;
         gf.lev_head = gf.lev_tail;
@@ -2164,10 +2244,13 @@ void gf_stream_reset (void)
 
     if(stop_kernel) {
         /* Under the lock the shipper's run request is made under: a
-         * request is ahead of this stop, or is not made (issue_run). */
+         * request is ahead of this stop, or is not made (issue_run). The
+         * live flag's 0 goes first: a ramp that runs out of bytes after
+         * the stop then ends at idle, not in an underrun that the next
+         * run start would take for a lost position. */
         pthread_mutex_lock(&latch_mx);
-        gfio_wr_attr("cnc/stop", "1");
         gfio_wr_attr("cnc/streaming", "0");
+        gfio_wr_attr("cnc/stop", "1");
         pthread_mutex_unlock(&latch_mx);
     }
     if(raised) {
@@ -2175,7 +2258,7 @@ void gf_stream_reset (void)
         snprintf(msg, sizeof(msg), "gfstream: kernel %s at a reset - alarming, position untrusted\n",
                  state);
         rt_log(msg);
-        fault_flag = true;
+        raise_fault("the kernel stopped under a reset");
     } else if(acknowledged) {
         /* A latch write that failed is reported again after the
          * acknowledgment: the next failure is a new episode. */
@@ -2216,7 +2299,7 @@ int gf_stream_readback (int32_t steps[3], uint32_t wait_ms)
             if(rc < 0 && at_rest) {
                 rt_log("gfstream: the tail a reset stopped cannot be read back - "
                        "alarming, position untrusted\n");
-                fault_flag = true;
+                raise_fault("the position a reset stopped at cannot be read back");
             }
             return rc;
         }
@@ -2230,9 +2313,20 @@ bool gf_stream_fault_take (void)
     return atomic_exchange(&fault_flag, false);
 }
 
+const char *gf_stream_fault_cause (void)
+{
+    return atomic_exchange(&fault_cause, NULL);
+}
+
 uint8_t gf_stream_clamp_take (void)
 {
-    return atomic_exchange(&late_flags, 0);
+    uint8_t late = atomic_exchange(&late_flags, 0);
+    /* A run the shipper restarted after an underrun: the counters prove
+     * nothing, and the reference goes here, on the protocol thread, not
+     * on the shipper. */
+    if(late & GF_UNTRUSTED)
+        gfhome_invalidate();
+    return late;
 }
 
 /* The hold drop the shipper found owed, taken on the protocol thread. A
@@ -2350,10 +2444,13 @@ bool gf_stream_suspend (void)
 /* The 40 V motor rail tolerates a clean power-up but not a fast off/on
  * bounce: re-enabling within ~tens of ms of the previous drop can leave
  * the supply folded back, where the SDMA stream plays and counts
- * normally while the motors produce no torque or stall mid-move. Every
- * takeover of the pulse device therefore starts with a deliberate off
- * period so the rail always powers up from a settled state.
- * Conf key: rail_settle_s (seconds, 0 disables). */
+ * normally while the motors produce no torque or stall mid-move. A
+ * standalone takeover (no broker) that finds the rail off (the device
+ * disabled, or a state that cannot be read) waits out a settle period
+ * before the enable that follows powers it up. A rail that is up is left
+ * up: an off period there would be the bounce itself. Under forgectrl's
+ * broker the rail is the daemon's and this never runs.
+ * Conf key: rail_settle_s (seconds, 0 disables; standalone only). */
 #define RAIL_SETTLE_S_DEFAULT 2.5f
 
 static void rail_settle (void)
@@ -2361,7 +2458,9 @@ static void rail_settle (void)
     float s = gfio_conf_read_float("rail_settle_s", RAIL_SETTLE_S_DEFAULT);
     if(s <= 0.0f)
         return;
-    gfio_wr_attr("cnc/disable", "1");
+    char state[16] = "";
+    if(gfio_rd_attr("cnc/state", state, sizeof(state)) == 0 && strcmp(state, "disabled") != 0)
+        return;
     fflog(LOG_INFO, "gfstream: settling motor rail for %.1f s", s);
     for(double end = wall_s() + (double)s; wall_s() < end; )
         sleep_ns(50000000);
@@ -2415,9 +2514,8 @@ bool gf_stream_resume (void)
      * shipper out until the final state swap, and rail_settle alone is
      * seconds - a SCHED_FIFO thread must never wait on that. */
 
-    /* Standalone, the exiting session dropped the 40 V rail moments ago
-     * and our open bounced it back on; give the supply a real off
-     * period first. */
+    /* Standalone, a rail the exiting session left off settles before the
+     * enable below powers it up (rail_settle). */
     if(!gfio_pulse_inherited())
         rail_settle();
 
@@ -2494,20 +2592,29 @@ static const char *start_config (void)
     return NULL;
 }
 
-void gf_stream_init (void)
+/* gf.lock and latch_mx are contended by the SCHED_FIFO shipper against
+ * normal-priority threads on a uniprocessor (latch_mx is held across the
+ * latch writer's retry sleeps): priority inheritance bounds the inversion
+ * when a preempted holder blocks the shipper. Rebuilt at init, before any
+ * user of either lock runs. */
+static void stream_locks_init (void)
 {
-    const char *dev = getenv("GFSINK"), *opt;
-
-    /* gf.lock is contended by the SCHED_FIFO shipper against two
-     * normal-priority threads on a uniprocessor: priority inheritance
-     * bounds the inversion when a preempted holder blocks the shipper.
-     * Rebuilt here, before any user of the lock runs. */
     pthread_mutexattr_t ma;
     pthread_mutexattr_init(&ma);
     pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT);
     pthread_mutex_destroy(&gf.lock);
     pthread_mutex_init(&gf.lock, &ma);
+    pthread_mutex_destroy(&latch_mx);
+    pthread_mutex_init(&latch_mx, &ma);
     pthread_mutexattr_destroy(&ma);
+}
+
+void gf_stream_init (void)
+{
+    const char *dev = getenv("GFSINK"), *opt;
+
+    stream_locks_init();
+    rt_log_open();
 
     /* Hardware writes stay gated off for null-sink instances. */
     gfio_set_hw(dev != NULL && *dev != '\0');
@@ -2516,10 +2623,15 @@ void gf_stream_init (void)
      * defaults with a warning rather than being applied: a zero rate is
      * a division by zero in the pacing math, a rate above the kernel's
      * effective playback ceiling underruns by construction, and a depth
-     * the stream ring cannot hold faults on the first ship. */
+     * the stream ring cannot hold faults on the first ship. The stream's
+     * knobs (the tick, the depth, the lead, the byte dump and the latch
+     * sideband) are test hooks: honored in a null-sink run only, so an
+     * environment that reaches a machine's controller (the supervisor
+     * passes its own on) cannot widen the lit tail a disarm leaves in the
+     * kernel. */
     unsigned xy_mode = gfio_xy_microsteps();
     gf.rate = gfio_xy_tick_hz_of(xy_mode);
-    if((opt = getenv("GFSINK_RATE")) && *opt) {
+    if((opt = gfio_test_hook("GFSINK_RATE")) && *opt) {
         long v = strtol(opt, NULL, 10);
         if(v >= GFSINK_RATE_MIN && v <= GFSINK_RATE_MAX)
             gf.rate = (uint32_t)v;
@@ -2528,7 +2640,7 @@ void gf_stream_init (void)
                   opt, GFSINK_RATE_MIN, GFSINK_RATE_MAX, gf.rate);
     }
     uint32_t depth_ms = GFSINK_DEPTH_MS_DEFAULT;
-    if((opt = getenv("GFSINK_DEPTH_MS")) && *opt) {
+    if((opt = gfio_test_hook("GFSINK_DEPTH_MS")) && *opt) {
         long v = strtol(opt, NULL, 10);
         if(v >= GFSINK_DEPTH_MS_MIN && (uint64_t)gf.rate * (uint64_t)v / 1000 <= RING_SIZE / 2)
             depth_ms = (uint32_t)v;
@@ -2547,10 +2659,12 @@ void gf_stream_init (void)
             stall_ms = (uint32_t)strtoul(opt, NULL, 10);
         if((opt = getenv("GFSINK_WRITE_STALL_MS")) && *opt)
             write_stall_ms = (uint32_t)strtoul(opt, NULL, 10);
+        if((opt = getenv("GFSINK_DRAIN_MS")) && *opt)
+            sink_drain_s = (double)strtoul(opt, NULL, 10) / 1000.0;
     }
 
     uint32_t lead_ms = GFSINK_LEAD_MS_DEFAULT;
-    if((opt = getenv("GFSINK_LEAD_MS")) && *opt) {
+    if((opt = gfio_test_hook("GFSINK_LEAD_MS")) && *opt) {
         long v = strtol(opt, NULL, 10);
         if(v >= GFSINK_LEAD_MS_MIN && v <= GFSINK_LEAD_MS_MAX)
             lead_ms = (uint32_t)v;
@@ -2563,9 +2677,9 @@ void gf_stream_init (void)
     /* Bench/debug: mirror every shipped byte to a file for offline
      * stream inspection (works in null-sink mode too), and every latch
      * write to the sideband the harnesses read. */
-    if((opt = getenv("GFSINK_DUMP")) && *opt)
-        gf.dump_fd = open(opt, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if((opt = getenv("GFSINK_LATCH_LOG")) && *opt)
+    if((opt = gfio_test_hook("GFSINK_DUMP")) && *opt)
+        gf.dump_fd = open(opt, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if((opt = gfio_test_hook("GFSINK_LATCH_LOG")) && *opt)
         latch_log_fd = open(opt, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
 
     if(dev != NULL && *dev != '\0') {
@@ -2576,10 +2690,10 @@ void gf_stream_init (void)
             exit(1);
         }
 
-        /* Standalone, this open may have re-powered the 40 V rail
-         * moments after the previous holder dropped it; settle it
-         * before configuring. Under the broker the device (and the
-         * rail's state) is continuous across our restarts. */
+        /* Standalone, a rail the previous holder left off settles before
+         * the enable below powers it up (rail_settle). Under the broker
+         * the device (and the rail's state) is continuous across our
+         * restarts. */
         if(!gfio_pulse_inherited())
             rail_settle();
         else
@@ -2626,6 +2740,25 @@ void gf_stream_init (void)
           gf.active ? dev : "null-sink (no GFSINK)", xy_mode, gf.rate, depth_ms, lead_ms);
 }
 
+/* The exit's stop, decided on what the kernel does, not on what the
+ * shipper last asked of it: a live run gets the ramp, and a tail the
+ * shipper has finished shipping (the stream ended, the kernel still
+ * plays its last depth) plays out, dark under the latch that
+ * gf_stream_shutdown locked first. Either is waited for, 2 s at most;
+ * only a kernel that still has not come to idle is halted. */
+static void exit_stop (void)
+{
+    gfio_wr_attr("cnc/streaming", "0");
+    if(!gf_stream_kernel_idle()) {
+        if(gf.kernel_running)
+            gfio_wr_attr("cnc/stop", "1");
+        for(int i = 0; i < 100 && !gf_stream_kernel_idle(); i++)
+            sleep_ns(20 * 1000 * 1000L);
+    }
+    if(!gf_stream_kernel_idle())
+        gfio_wr_attr("cnc/halt", "1");
+}
+
 void gf_stream_shutdown (void)
 {
     static bool done = false;
@@ -2633,6 +2766,24 @@ void gf_stream_shutdown (void)
     if(done || !gf.threads_started)
         return;
     done = true;
+
+    /* FIRE is severed at the exit's request, before anything drains: the
+     * stream's fire flags, so whatever the shipper still ships goes dark,
+     * and the latch, so what the kernel still plays of the job (an ended
+     * stream's last depth) plays dark. Under the broker this close
+     * is not the final close of the pulse device, so the kernel's
+     * close-relock does not fire; the lock is written here (a no-op when
+     * already locked), with the retries. The supervisor's exit safing
+     * writes the same lock again on the reap. */
+    laser_armed = false;
+    fire_gate = false;
+    if(gf.active) {
+        pthread_mutex_lock(&latch_mx);
+        bool ok = latch_write_locked(true);
+        pthread_mutex_unlock(&latch_mx);
+        if(!ok)
+            fflog(LOG_CRIT, "gfstream: laser latch relock failed at exit");
+    }
 
     quit = true;
     armed = false;
@@ -2642,29 +2793,8 @@ void gf_stream_shutdown (void)
     pthread_join(gf.producer_tid, NULL);
     pthread_join(gf.shipper_tid, NULL);
 
-    if(gf.active && !gf.suspended) {
-        gfio_wr_attr("cnc/streaming", "0");
-        /* A run still playing gets the ramp, never a halt: the halt is
-         * for a kernel that did not stop on its own. */
-        if(gf.kernel_running) {
-            gfio_wr_attr("cnc/stop", "1");
-            for(int i = 0; i < 100 && !gf_stream_kernel_idle(); i++)
-                sleep_ns(20 * 1000 * 1000L);
-        }
-        if(!gf_stream_kernel_idle())
-            gfio_wr_attr("cnc/halt", "1");
-    }
-    /* Under the broker this close is not the final close of the pulse
-     * device, so the kernel's close-relock does not fire; relock
-     * explicitly (a no-op when already locked), with the retries. The
-     * supervisor's exit safing writes the same lock again on the reap. */
-    if(gf.active) {
-        pthread_mutex_lock(&latch_mx);
-        bool ok = latch_write_locked(true);
-        pthread_mutex_unlock(&latch_mx);
-        if(!ok)
-            fflog(LOG_CRIT, "gfstream: laser latch relock failed at exit");
-    }
+    if(gf.active && !gf.suspended)
+        exit_stop();
     if(gf.clamped)
         fflog(LOG_WARNING, "gfstream: %llu late events clamped",
               (unsigned long long)gf.clamped);

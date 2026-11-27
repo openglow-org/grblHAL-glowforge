@@ -24,7 +24,8 @@
 #include <stdbool.h>
 
 void eeprom_close (void);
-void eeprom_sync (void);
+bool eeprom_sync (void);
+bool eeprom_write_block (uint32_t addr, const uint8_t *data, uint32_t size);
 bool set_eeprom_name (const char *name);
 uint8_t eeprom_get_char (uint32_t addr );
 void eeprom_put_char (uint32_t addr, uint8_t new_value );

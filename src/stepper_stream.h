@@ -159,15 +159,24 @@ int gf_stream_readback (int32_t steps[3], uint32_t wait_ms);
 // write failure). Clears the flag; caller raises the alarm.
 bool gf_stream_fault_take (void);
 
+// The last stream fault's cause in plain words, for the sender ("the kernel
+// stopped mid-run"), or NULL when none was recorded. Clears it.
+const char *gf_stream_fault_cause (void);
+
 // The references late steps have cost: late steps clamped outside an armed
 // window that owed X or Y a full step (the microstep mode's count of steps,
 // gfio_xy_microsteps) give GF_LATE_XY, ones that owed the lens two
 // half-steps give GF_LATE_Z, each once per stream. Steps can have been lost
 // there while every counter agrees, so the caller drops that reference: X
-// and Y's together, the lens's alone. 0 when none is owed. Clears what it
+// and Y's together, the lens's alone. GF_UNTRUSTED: the shipper met a
+// kernel underrun at a run start outside the armed window and restarted
+// the run, so no counter proves the position: the take drops the whole
+// reference itself (gfhome_invalidate), on the caller's thread, since the
+// shipper never calls core code. 0 when none is owed. Clears what it
 // returns. Protocol thread.
 #define GF_LATE_XY 0x01
 #define GF_LATE_Z  0x02
+#define GF_UNTRUSTED 0x04
 uint8_t gf_stream_clamp_take (void);
 
 // True when the kernel has played out a stream and the motors are owed
