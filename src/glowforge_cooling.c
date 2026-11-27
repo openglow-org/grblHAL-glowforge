@@ -41,6 +41,9 @@
     A missing or stale verdict (ts_mono older than 2 s) is treated as
     fire_ok=false, hold=true: the engine being gone must look exactly
     like a fault.
+    The verdict's reason goes to the sender as a warning once per change,
+    and so does its latest warning (warning, warning_seq) once per change
+    of the number; at the start, what stands on the file is relayed once.
 
   - the verdict has two tiers inside an open armed window, keyed on its
     name. The fail tier (FIRE, CRASH, AIRFLOW, CRITICAL) ends the job:
@@ -161,6 +164,13 @@ _Static_assert(__atomic_always_lock_free(sizeof(uint64_t), 0),
                "the verdict deadline is read by a real-time thread: its atomic must be lock-free");
 static char v_reason[112];
 static char v_reason_shown[112];
+/* The engine's latest warning (a warning that changes no verdict) and its
+ * number, which moves with each new one; the number last relayed. 0 at the
+ * start, so the first read relays the warning standing on the file, as the
+ * relay of the reason relays the reason standing then. */
+static char v_warning[112];
+static unsigned long v_warning_seq;
+static unsigned long v_warning_shown;
 static char v_name[16];                 /* the verdict's name (its tier) */
 /* The verdict's ack_wait field: a fault waits for the operator's
  * Acknowledge, whatever the verdict's name is. Protocol thread only, as
@@ -436,7 +446,7 @@ static bool report_answered (bool refused, const char *resp, ssize_t n)
  * cover connect(), and a wedged listener (full accept backlog) blocks
  * a plain connect through minutes of SYN retries. True when the engine
  * answered it (report_answered). */
-static bool report_send (const char *mode, bool armed, bool density)
+static bool report_send (const char *mode, bool armed)
 {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if(fd < 0)
@@ -470,10 +480,9 @@ static bool report_send (const char *mode, bool armed, bool density)
         if(report_secret[0])
             snprintf(who, sizeof(who), "X-ForgeFIRM-Report: %s\r\n", report_secret);
         int n = snprintf(req, sizeof(req),
-            "POST /cool/state?mode=%s&armed=%d&model=%s HTTP/1.1\r\n"
+            "POST /cool/state?mode=%s&armed=%d HTTP/1.1\r\n"
             "Host: 127.0.0.1\r\nConnection: close\r\n%s"
-            "Content-Length: 0\r\n\r\n", mode, armed ? 1 : 0,
-            density ? "density" : "analog", who);
+            "Content-Length: 0\r\n\r\n", mode, armed ? 1 : 0, who);
         if(n > 0 && n < (int)sizeof(req) && write(fd, req, (size_t)n) == n) {
             char resp[128];
             ssize_t got = read(fd, resp, sizeof(resp));     /* the engine's answer */
@@ -494,7 +503,6 @@ static pthread_mutex_t rep_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rep_cv = PTHREAD_COND_INITIALIZER;
 static char rep_mode[12] = "idle";
 static bool rep_armed = false;
-static bool rep_density = true;     /* the dose model in force at the report */
 static unsigned rep_gen = 0;        /* the window the report speaks for (win_gen) */
 static unsigned rep_seq = 0;
 
@@ -504,7 +512,7 @@ static void *reporter_thread (void *arg)
 
     unsigned seen = 0, gen;
     char mode[12];
-    bool armed, density;
+    bool armed;
 
     pthread_mutex_lock(&rep_mx);
     for(;;) {
@@ -513,11 +521,10 @@ static void *reporter_thread (void *arg)
         seen = rep_seq;
         strcpy(mode, rep_mode);
         armed = rep_armed;
-        density = rep_density;
         gen = rep_gen;
         pthread_mutex_unlock(&rep_mx);
 
-        if(report_send(mode, armed, density)) {
+        if(report_send(mode, armed)) {
             atomic_store(&rep_answered_gen, gen);
             atomic_store(&rep_answered_ms, mono_ms64());
         }
@@ -550,7 +557,6 @@ static void report_now (void)
     strncpy(rep_mode, mode, sizeof(rep_mode) - 1);
     rep_mode[sizeof(rep_mode) - 1] = '\0';
     rep_armed = laser_on_window;
-    rep_density = gflaser_density();
     rep_gen = win_gen;
     rep_seq++;
     pthread_cond_signal(&rep_cv);
@@ -649,6 +655,10 @@ static void verdict_read (void)
     atomic_store_explicit(&v_armed, own_window && json_bool(body, "armed", false), memory_order_relaxed);
     json_str(body, "reason", v_reason, sizeof(v_reason));
     json_str(body, "verdict", v_name, sizeof(v_name));
+    /* Absent reads as no warning: the fields gate nothing. */
+    double wseq;
+    json_str(body, "warning", v_warning, sizeof(v_warning));
+    v_warning_seq = json_num(body, "warning_seq", &wseq) && wseq > 0.0 ? (unsigned long)wseq : 0;
     /* Absent reads as false, as ack_wait does: fire_ok carries the block. */
     v_button_reserved = json_bool(body, "button_reserved", false);
     /* Absent reads as false: the field gates nothing by itself (fire_ok
@@ -913,6 +923,10 @@ void gfcool_poll (void)
                 if(v_reason[0] && strcmp(v_reason, v_reason_shown))
                     warn(v_reason);
                 strcpy(v_reason_shown, v_reason);
+                /* And its latest warning, once per change of the number. */
+                if(v_warning_seq != v_warning_shown && v_warning[0])
+                    warn(v_warning);
+                v_warning_shown = v_warning_seq;
             }
 
             /* A verdict that blocks fire inside the window holds the

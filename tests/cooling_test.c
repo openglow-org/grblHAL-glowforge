@@ -49,7 +49,10 @@
     answers only a harness that publishes its own verdicts);
   - no report answered for 3 s reads as a stale reporter, and an episode
     of unanswered reports is logged once at its start and once at its end;
-  - a report secret that is not 32 hex digits is dropped and said once.
+  - a report secret that is not 32 hex digits is dropped and said once;
+  - the verdict's reason goes to the sender once per change, and its
+    latest warning once per change of the warning's number, the one
+    standing on the file at the start included.
 */
 #include <math.h>
 #include <pthread.h>
@@ -147,12 +150,22 @@ system_t sys;
 settings_t settings;
 static sys_state_t cur_state = STATE_IDLE;
 sys_state_t state_get (void) { return cur_state; }
+static message_type_t last_type;
 void report_message (const char *msg, message_type_t type)
 {
-    (void)type;
+    last_type = type;
     snprintf(last_message, sizeof(last_message), "%s", msg ? msg : "");
     size_t n = strlen(all_messages);
     snprintf(all_messages + n, sizeof(all_messages) - n, "%s\n", msg ? msg : "");
+}
+
+/* The lines the sender has been sent since the case's reset. */
+static int message_lines (void)
+{
+    int n = 0;
+    for(const char *p = all_messages; *p; p++)
+        n += *p == '\n';
+    return n;
 }
 
 /* --- test driver ----------------------------------------------------- */
@@ -266,6 +279,7 @@ static void reset_state (void)
     coolant_reported.flood = Off;
     atomic_store(&v_fresh_until_ms, 0);
     v_reason_shown[0] = '\0';
+    v_warning_shown = 0;
     publish_extra = "";
 }
 
@@ -1042,6 +1056,49 @@ int main (void)
     atomic_store(&rep_answered_ms, mono_ms64());
     CHECK(!gfcool_report_stale(), "an answered report reads fresh");
     harness_engine = true;
+
+    printf("the engine's reason and its latest warning, relayed to the sender:\n");
+
+    reset_state();
+    publish_extra = ",\"warning\":\"head accelerometer not answering - crash watch off\",\"warning_seq\":1";
+    publish(true, "OK", false, true, false, 0.0);
+    gfcool_poll();
+    CHECK(!strcmp(all_messages, "head accelerometer not answering - crash watch off\n") &&
+          last_type == Message_Warning, "at the start, the warning standing on the file: one warning line");
+    publish(true, "OK", false, true, false, 0.0);
+    gfcool_poll();
+    CHECK(message_lines() == 1, "the same number again relays nothing");
+    publish_extra = ",\"warning\":\"laser supply power-good dropped\",\"warning_seq\":2";
+    publish(true, "OK", false, true, false, 0.0);
+    gfcool_poll();
+    CHECK(message_lines() == 2 && !strcmp(last_message, "laser supply power-good dropped") &&
+          last_type == Message_Warning, "a new number relays its warning, one line");
+    publish(false, "OVERTEMP", true, false, false, 0.0);
+    gfcool_poll();
+    CHECK(message_lines() == 3 && !strcmp(last_message, "test: fire blocked") && last_type == Message_Warning,
+          "a new reason is relayed as before, one line, and the unmoved number adds none");
+    publish(false, "OVERTEMP", true, false, false, 0.0);
+    gfcool_poll();
+    CHECK(message_lines() == 3, "the same reason again relays nothing");
+    publish(true, "OK", false, true, false, 0.0);
+    gfcool_poll();
+    publish_extra = ",\"warning\":\"thermal cooldown timed out\",\"warning_seq\":3";
+    publish(false, "OVERTEMP", true, false, false, 0.0);
+    gfcool_poll();
+    size_t am = strlen(all_messages), tail = strlen("test: fire blocked\nthermal cooldown timed out\n");
+    CHECK(message_lines() == 5 && am >= tail &&
+          !strcmp(all_messages + am - tail, "test: fire blocked\nthermal cooldown timed out\n") &&
+          last_type == Message_Warning,
+          "a read that brings a new reason and a new number: two lines, the reason then the warning");
+
+    /* A warning whose condition has cleared stands on the file with no
+     * words under its number: a controller that starts then says nothing. */
+    reset_state();
+    publish_extra = ",\"warning\":\"\",\"warning_seq\":7";
+    publish(true, "OK", false, true, false, 0.0);
+    gfcool_poll();
+    CHECK(message_lines() == 0, "at the start, a cleared warning's number with no words: nothing relayed");
+    publish_extra = "";
 
     unlink(verdict_path);
     printf(failures ? "FAIL: %d check(s) failed\n"
