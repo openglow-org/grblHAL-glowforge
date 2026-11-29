@@ -27,12 +27,12 @@
   untouched); consecutive power bytes would be dropped by the script
   (transitions are coalesced per tick, so a power byte always has a
   tick byte directly behind it); and every plain run start resets the
-  hardware duty to ~100%, so a power byte leads every kernel run before
+  hardware duty to zero, so a power byte leads every kernel run before
   any fire bit can occur. Arming policy lives in glowforge_laser.c: the
   kernel laser latch stays locked except inside an operator-armed job
   window, and while armed an underrun faults instead of the stop/run
-  retry (a restarted run resets the duty - queued fire bits would
-  replay at ~full power).
+  retry (a restarted run resets the duty to zero - queued fire bits
+  would replay at zero duty, not at their power).
 
   The FIRE bit is a request, never a permission. The core's fire state
   (cur_fire) says what the job asked for; the fire gate says whether it
@@ -1374,10 +1374,11 @@ static int issue_run (void)
             continue;
         }
         if(strcmp(state, "underrun") == 0) {
-            /* Laser armed: a restarted run resets the hardware duty,
-             * so replaying the queued bytes could fire remaining
-             * fire bits at ~full power. At the retry, the underrun
-             * outlasted its acknowledgment: the stop write did not
+            /* Laser armed: a restarted run resets the hardware duty
+             * to zero, so replaying the queued bytes would play the
+             * remaining fire bits at zero duty, not at their power.
+             * At the retry, the underrun outlasted its
+             * acknowledgment: the stop write did not
              * take, and the run is asked for again once, never more.
              * Either way, ack the underrun and fail safe; the alarm
              * path relocks the latch. The log line names the entry
@@ -1842,10 +1843,11 @@ static void ship_pass (void)
              * to ONE power byte (the script drops back-to-back power
              * bytes; the tick byte below always follows it). A power
              * byte also MUST lead every kernel run (!power_sent): the
-             * run start resets the hardware duty to ~100%, and only a
-             * power byte ahead of the first fire bit closes that
-             * full-power window. Power bytes cost no machine tick, so
-             * insertions leave the due math untouched. */
+             * run start resets the hardware duty to zero, and only a
+             * power byte ahead of the first fire bit makes the first
+             * fire bits play at their power. Power bytes cost no
+             * machine tick, so insertions leave the due math
+             * untouched. */
             bool due_ev = false;
             uint8_t ev_power = gf.cur_power;
             while(gf.lev_head != gf.lev_tail &&

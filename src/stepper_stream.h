@@ -74,9 +74,10 @@ void gf_stream_laser_model (uint32_t period_ticks, uint32_t min_ticks);
 
 // Laser arming state (glowforge_laser.c owns the policy). While armed an
 // underrun faults the stream instead of the stop/run retry: a restarted
-// run resets the hardware PWM duty, so replaying queued fire bits would
-// fire at ~full power. Fire events are masked with it at the producer
-// as well: a transition queued after the window closed carries no fire.
+// run resets the hardware PWM duty to zero, so the queued fire bits would
+// replay at zero duty, not at the power they were made for. Fire events
+// are masked with it at the producer as well: a transition queued after
+// the window closed carries no fire.
 void gf_stream_laser_arm (bool armed);
 void gf_stream_jog (bool jog);
 
