@@ -2845,7 +2845,32 @@ int main(void)
        registered before the module still hears of the home. */
     reset_state();
     grbl.on_homing_completed = homed_before;
-    gflaser_init();
+    /* Case S20a - the controller starts under the engine's red flash (a
+       fail-tier stop restarts it with the flash up): its dark lamp is
+       recorded, and nothing is written over the red. */
+    {
+        char lroot[] = "/tmp/laser-arm-red-XXXXXX";
+        char d[300];
+        CHECK(mkdtemp(lroot) != NULL, "an LED tree");
+        for (int i = 1; i <= 3; i++) {
+            snprintf(d, sizeof(d), "%s/button_led_%d", lroot, i);
+            mkdir(d, 0755);
+            led_put(lroot, i, "pulse_on", i == 1 ? 1000 : 0);
+            led_put(lroot, i, "pulse_off", i == 1 ? 1000 : 0);
+            led_put(lroot, i, "speed", 160);
+            led_put(lroot, i, "target", i == 1 ? 255 : 0);
+        }
+        setenv("GF_LED_ROOT", lroot, 1);
+        lamp_now = -1;
+        gflaser_init();
+        CHECK(lamp_now == Lamp_Off && led_val(lroot, 1, "pulse_on") == 1000 &&
+              led_val(lroot, 1, "target") == 255 && led_val(lroot, 2, "target") == 0 &&
+              led_val(lroot, 3, "target") == 0,
+              "a controller started under the red flash records its dark lamp, the red left standing");
+        unsetenv("GF_LED_ROOT");
+        snprintf(d, sizeof(d), "rm -rf %s", lroot);
+        if (system(d) != 0) { /* scratch */ }
+    }
     script(true, true, 2);
     CHECK(gflaser_arm() && laser_ok, "armed for the home");
     gflaser_poll();

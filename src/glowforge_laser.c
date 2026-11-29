@@ -2351,8 +2351,11 @@ void gflaser_init (void)
      * nothing closed it on the way out - without this the ring would
      * glow "press to arm" on the disarmed machine the supervisor just
      * respawned. The same reasoning as clearing a dead session's stream
-     * flag when this one takes the device. */
-    button_lamp(Lamp_Off);
+     * flag when this one takes the device. Under the cooling engine's
+     * red flash (a fail-tier stop restarts the controller with it up) the
+     * dark lamp is recorded and not written: the red is the engine's to
+     * end, and lamp_keep writes the lamp once it has. */
+    lamp_follow(Lamp_Off);
 
     on_program_completed = grbl.on_program_completed;
     grbl.on_program_completed = onProgramCompleted;
