@@ -283,6 +283,18 @@ static void reset_state (void)
     publish_extra = "";
 }
 
+/* The reporter thread answers a window's report on its own clock (a
+   refused report answers this harness). True once it has answered the
+   current window's, waited for at most 2 s: a read the case needs to
+   carry the acknowledgment begins after that. */
+static bool window_answered (void)
+{
+    struct timespec step = { 0, 1000000L };
+    for(int i = 0; i < 2000 && atomic_load(&rep_answered_gen) != win_gen; i++)
+        nanosleep(&step, NULL);
+    return atomic_load(&rep_answered_gen) == win_gen;
+}
+
 int main (void)
 {
     int fd = mkstemp(verdict_path);
@@ -321,6 +333,7 @@ int main (void)
     printf("the per-tick gate's input against the arm-time gate:\n");
 
     reset_state();
+    bool answered = window_answered();  /* the disarm's report, above */
     laser_on_window = true;
     publish(true, "OK", false, true, false, 0.0);
     verdict_read();
@@ -328,7 +341,7 @@ int main (void)
     CHECK(!gfcool_fire_ok(), "the arm-time gate still waits on the engine's acknowledgment");
     publish(true, "OK", false, true, true, 0.0);
     verdict_read();
-    CHECK(gfcool_fire_ok(), "the acknowledged verdict passes the arm-time gate");
+    CHECK(answered && gfcool_fire_ok(), "the acknowledged verdict passes the arm-time gate");
     publish(true, "OK", false, true, true, 3.0);
     verdict_read();
     CHECK(!gfcool_verdict_fire_ok(), "a stale verdict is no verdict");
