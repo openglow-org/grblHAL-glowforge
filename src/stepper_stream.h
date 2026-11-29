@@ -108,8 +108,9 @@ bool gf_stream_lit_ticks (uint32_t *lit);
 
 // Serialized cnc/laser_latch write (lock = 1 locks the latch). Every
 // latch write in the process goes through here: the writer records which
-// way this process last wrote the latch, and the shipper's run-start
-// relight undoes only a lock this process wrote. A lock is retried and,
+// way this process last wrote the latch (gf_stream_latch_locked_by_us),
+// and a reset and a disarm lock the latch only when that record says this
+// process unlocked it. A run start writes no latch. A lock is retried and,
 // if it still fails, faults the stream (the realtime hook alarms and
 // disarms). An unlock that fails returns false and unlocks nothing; an
 // unlock the kernel refuses because the cooling engine holds the latch

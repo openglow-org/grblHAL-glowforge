@@ -37,20 +37,27 @@ card.
 ## Build and test
 
 ```sh
-cmake -B build && cmake --build build
-./build/switch_map_test
-./build/laser_arm_test
+cmake -B build -DGFMCODE_WAIT_S=5.0 && cmake --build build
+for t in switch_map_test laser_arm_test latch_test cooling_test switches_test \
+         serial_test lens_home_test xy_scale_test ctlport_test; do ./build/$t; done
 ```
 
 On a host without `GFSINK` the driver runs the real core, planner and stream
 code against a **null sink**, which is what makes the laser path testable
-without hardware. Two harnesses drive that build over TCP and live in the
+without hardware. Eleven harnesses drive that build over TCP and live in the
 `forgefirm` repository, under `scripts/bench/`:
 
 ```sh
-python3 laser_stream_test.py build/grblHAL_glowforge
-python3 laser_lifecycle_test.py build/grblHAL_glowforge
+for h in laser_stream_test laser_lifecycle_test z_envelope_test xy_mode_test planner_blocks_test \
+         ctlport_test mcode_test envelope_test manual_home_test cool_report_test tray_test; do
+  python3 $h.py build/grblHAL_glowforge
+done
 ```
+
+`.github/workflows/build.yml` runs these, an armhf build and the unit tests
+under the sanitizers; [AGENTS.md](AGENTS.md) and the
+[Test](https://docs.forgefirm.org/developers/testing/) page say what each
+proves.
 
 The board binary is a cross-build with the i.MX6 toolchain:
 `forgefirm/scripts/bench/build-glowforge.sh`.
