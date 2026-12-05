@@ -309,7 +309,9 @@ static on_settings_changed_ptr settings_changed_chain;
  * (glowforge_io.h) holds the list and the reason for each: the XY scale
  * and its rate ceiling, the lens screw, laser mode, the laser's hold and
  * off settings, $22's homing bits, the tool-change mode, the coolant
- * on-delay and the homing cycles. Re-asserted before the chain runs, so
+ * on-delay, the laser's on and off delays, the overrides' reset at a
+ * program end, the laser output's enable, the X and Y travel and the
+ * homing cycles. Re-asserted before the chain runs, so
  * everything the chain derives (the spindle's laser capability included)
  * sees the values in force, in RAM only like $35. */
 static void apply_machine_pins (settings_t *settings)
@@ -346,6 +348,14 @@ static void apply_machine_pins (settings_t *settings)
             pinned = "$341";
         else if(was.coolant.on_delay != settings->coolant.on_delay)
             pinned = "$673";
+        else if(was.spindle.on_delay != settings->spindle.on_delay)
+            pinned = "$394";
+        else if(was.spindle.off_delay != settings->spindle.off_delay)
+            pinned = "$539";
+        else if(was.flags.restore_overrides != settings->flags.restore_overrides)
+            pinned = "$60";
+        else if(was.pwm_spindle.flags.pwm_disable != settings->pwm_spindle.flags.pwm_disable)
+            pinned = "$9";
         if(pinned) {
             char msg[80];
             snprintf(msg, sizeof(msg), "%s %s set by the machine here: the write did not take", pinned,
@@ -549,15 +559,46 @@ static status_code_t macro_execute (macro_id_t macro, line_number_t line_number,
  * (system_execute_line): read_float, a whole number by isintf (within
  * 0.001 above one), then the id truncated, with no look at what follows
  * the number. So $030=, $30.0=, $30.0005= and $30x= are all $30 here as
- * they are there. */
+ * they are there.
+ *
+ * The X and Y travel, $130 and $131, are pinned at the board's
+ * (glowforge_io.h), and a write of another value is answered here, before
+ * the core stores it, as a pinned setting's write is: ok, and a line that
+ * names the setting. The core drops an axis's homed bit when its travel
+ * changes, and the bed limit with it until the next home, so a write the
+ * dispatch put back afterwards would still leave the head free past the
+ * bed. Only where the core would store it (Idle, Alarm, E-stop, check
+ * mode); elsewhere the core's own answer stands. A write of the board's
+ * value, a negative one, and one whose value does not read go on to the
+ * core, which stores the first and refuses the others. */
 static on_unknown_sys_command_ptr unknown_sys_command_chain;
 
 static status_code_t power_setting_write (sys_state_t state, char *line)
 {
     uint_fast8_t idx = 0;
     float id;
+    char *args = strchr(line, '=');
 
-    if(strchr(line, '=') && gflaser_armed() &&
+    if(args && read_float(line, &idx, &id) && isintf(id) &&
+       ((setting_id_t)id == Setting_AxisMaxTravel || (setting_id_t)id == Setting_AxisMaxTravel + 1) &&
+       (state == STATE_IDLE || (state & (STATE_ALARM|STATE_ESTOP|STATE_CHECK_MODE)))) {
+        uint_fast8_t vidx = 0;
+        float value;
+        float board = (setting_id_t)id == Setting_AxisMaxTravel ? DEFAULT_X_MAX_TRAVEL : DEFAULT_Y_MAX_TRAVEL;
+        char *v = args + 1;
+
+        while(*v == ' ')
+            v++;
+        if(read_float(v, &vidx, &value) && value >= 0.0f && value != board) {
+            char msg[80];
+            snprintf(msg, sizeof(msg), "$%d is set by the machine here: the write did not take", (int)id);
+            report_message(msg, Message_Warning);
+            return Status_OK;
+        }
+    }
+
+    idx = 0;
+    if(args && gflaser_armed() &&
        read_float(line, &idx, &id) && id >= 0.0f && isintf(id)) {
         switch((setting_id_t)id) {
             case Setting_RpmMax:

@@ -26,7 +26,12 @@
   laser's off value (a typed 10 is overwritten), the $22 bits of the
   core's homing cycle off (a typed $22 with every bit set loses those six
   and keeps the rest), $341 at 4, M6 ignored (a typed 1 is overwritten),
-  $673 at 0, no coolant on-delay (a typed 3 s is overwritten), and
+  $673 at 0, no coolant on-delay (a typed 3 s is overwritten), $394 and
+  $539 at 0, no laser on or off delay (typed 5 s are overwritten), $60
+  bit 0 on, overrides back to 100 % at a program end (a typed 2 gets it
+  back and keeps bit 1 as typed), $9 bit 0 on, the laser output enabled
+  (a typed 0 gets it back), $130 and $131 at the board's travel (stored
+  600 and 400 are overwritten), and
   $44-$46, the homing cycle masks (a typed
   $44=1, or all three typed 0, is overwritten with the driver's cycles,
   whose union holds Z: the core keeps an axis homed only while a cycle
@@ -371,6 +376,17 @@ int main (void)
      * $673: a typed 3 s coolant on-delay goes back to none. */
     s.tool_change.mode = ToolChange_Manual;
     s.coolant.on_delay = 3000;
+    /* $394 and $539: typed 5 s laser on and off delays go back to none;
+     * $60 typed to 2 (overrides kept past M2) gets bit 0 back and keeps
+     * bit 1 as typed; $9 typed to 0 gets the laser output back; $130 and
+     * $131 stored at 600 and 400 go back to the board's travel. */
+    s.spindle.on_delay = 5000;
+    s.spindle.off_delay = 5000;
+    s.flags.restore_overrides = Off;
+    s.flags.no_restore_coord_sys = Off;
+    s.pwm_spindle.flags.pwm_disable = On;
+    s.axis[X_AXIS].max_travel = -600.0f;
+    s.axis[Y_AXIS].max_travel = -400.0f;
     s.axis[Z_AXIS].steps_per_mm = 999.0f;
     s.mode = Mode_Lathe;
     s.axis[X_AXIS].max_rate = 12000.0f;
@@ -384,6 +400,13 @@ int main (void)
     expect_u("$341 typed to 1 is re-asserted as 4", (unsigned)s.tool_change.mode,
              (unsigned)ToolChange_Ignore);
     expect_u("$673 typed to 3 is re-asserted as 0", s.coolant.on_delay, 0);
+    expect_u("$394 typed to 5 is re-asserted as 0", s.spindle.on_delay, 0);
+    expect_u("$539 typed to 5 is re-asserted as 0", s.spindle.off_delay, 0);
+    expect_u("$60 typed to 2 gets bit 0 back", (unsigned)s.flags.restore_overrides, 1);
+    expect_u("$60 keeps bit 1 as typed", (unsigned)s.flags.no_restore_coord_sys, 0);
+    expect_u("$9 typed to 0 gets bit 0 back", (unsigned)s.pwm_spindle.flags.pwm_disable, 0);
+    expect_f("$130 stored at 600 is re-asserted", s.axis[X_AXIS].max_travel, -DEFAULT_X_MAX_TRAVEL, 0.0f);
+    expect_f("$131 stored at 400 is re-asserted", s.axis[Y_AXIS].max_travel, -DEFAULT_Y_MAX_TRAVEL, 0.0f);
     expect_f("$102 typed to 999 is re-asserted", s.axis[Z_AXIS].steps_per_mm, DEFAULT_Z_STEPS_PER_MM, 1e-5f);
     expect_u("$32 is re-asserted again", (unsigned)s.mode, (unsigned)Mode_Laser);
     expect_f("$100 follows the mode", s.axis[X_AXIS].steps_per_mm, 213.333f, 1e-4f);

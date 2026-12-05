@@ -227,9 +227,25 @@ static inline bool gfio_motion_setting_refused (unsigned id, float value)
 // the coolant on-delay, at 0 (M8 and M9 drive the fan profile here, and
 // the delay runs inside a hold's resume, after the laser is restored and
 // before the cycle starts, long enough for the window's grace to close
-// under the resume, which would then run on dark), and $44-$46, the
-// homing cycle masks, at the core's defaults (Z, then X
-// and Y). The driver's $H never runs the core's cycles, but the core
+// under the resume, which would then run on dark), $394 and $539, the
+// laser's on and off delays, at 0 (in laser mode an M3, M4 or M5 that
+// changes the laser's state drains the planner and then waits the delay
+// at rest, so the window's grace runs down in the wait: a wait that runs
+// it out closes the window, and after an M3 the job runs on dark with no
+// alarm, since the core records the M3 only once the wait returns), $60
+// bit 0, overrides back to 100 % at M2 and M30, on (a power override
+// raised in one job would otherwise light the next one at that level;
+// bit 1, back to G54, stays the sender's), $9 bit 0, the laser output
+// enabled, on (with it clear the next arm leaves the power mapping frozen
+// at its last bounds, and after a restart every lit move is dark; the
+// other bits do nothing here), $130 and $131, the X and Y travel, at the
+// board's (the far edge of a home where envelope_x_mm or envelope_y_mm is
+// unset; nothing else holds them to the machine, and the core drops an
+// axis's homed bit, and with it the bed limit, when its travel changes,
+// so a write is answered before the core stores it, driver.c, and what
+// this pin holds is a stored value that differs), and $44-$46, the homing
+// cycle masks, at the core's defaults (Z, then X and Y). The driver's $H
+// never runs the core's cycles, but the core
 // recomputes its homing mask from them after every write of one and
 // keeps an axis homed only while the union names it: a typed $44 that
 // left Z out would drop the Z homed bit that the lens hold rests on
@@ -279,6 +295,12 @@ static inline uint8_t gfio_apply_machine_pins (settings_t *s, unsigned mode, uns
     s->homing.flags.override_locks = Off;
     s->tool_change.mode = ToolChange_Ignore;
     s->coolant.on_delay = 0;
+    s->spindle.on_delay = 0;
+    s->spindle.off_delay = 0;
+    s->flags.restore_overrides = On;
+    s->pwm_spindle.flags.pwm_disable = Off;
+    s->axis[X_AXIS].max_travel = -DEFAULT_X_MAX_TRAVEL;     /* stored negative, as the core keeps it */
+    s->axis[Y_AXIS].max_travel = -DEFAULT_Y_MAX_TRAVEL;
     _Static_assert(N_AXIS == 3, "the pin covers $44-$46: one homing cycle per axis");
     s->homing.cycle[0].mask = DEFAULT_HOMING_CYCLE_0;
     s->homing.cycle[1].mask = DEFAULT_HOMING_CYCLE_1;
