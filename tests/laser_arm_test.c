@@ -608,6 +608,18 @@ static bool leds_read(const char *root, int pulse, int target)
     return true;
 }
 
+/* All three LEDs read this pulse (on and off), and the white's targets:
+   red 200, green 255, blue 255. */
+static bool leds_white(const char *root, int pulse)
+{
+    static const int white[3] = { 200, 255, 255 };
+    for (int i = 1; i <= 3; i++)
+        if (led_val(root, i, "pulse_on") != pulse || led_val(root, i, "pulse_off") != pulse ||
+            led_val(root, i, "target") != white[i - 1])
+            return false;
+    return true;
+}
+
 /* A handler that registered for the end of a home before the module did. */
 static int homed_calls;
 static axes_signals_t homed_cycle;
@@ -2951,7 +2963,7 @@ int main(void)
             lamp_now = -1;
             cur_state = STATE_CYCLE;
             gflaser_poll();
-            CHECK(lamp_now == Lamp_Run && led_val(root, 1, "target") == 255, "the lamp is written solid white");
+            CHECK(lamp_now == Lamp_Run && leds_white(root, 0), "the lamp is written solid white");
             /* the engine's red flash over it: left alone */
             led_put(root, 1, "pulse_on", 1000); led_put(root, 1, "target", 255);
             for (int i = 2; i <= 3; i++) { led_put(root, i, "target", 0); led_put(root, i, "pulse_on", 0); }
@@ -2963,15 +2975,14 @@ int main(void)
             for (int i = 1; i <= 3; i++) { led_put(root, i, "target", 0); led_put(root, i, "pulse_on", 0); }
             clock_skip(LAMP_KEEP_S);
             gflaser_poll();
-            CHECK(led_val(root, 1, "target") == 255 && led_val(root, 2, "target") == 255 &&
-                  led_val(root, 3, "target") == 255, "the lamp lost under it is written again");
+            CHECK(leds_white(root, 0), "the lamp lost under it is written again");
             /* Solid white as it stands: nothing is written (a write would
                put the speed back to 64). */
             for (int i = 1; i <= 3; i++) { led_put(root, i, "speed", 7); }
             clock_skip(LAMP_KEEP_S);
             gflaser_poll();
             CHECK(led_val(root, 1, "speed") == 7 && led_val(root, 2, "speed") == 7 &&
-                  led_val(root, 3, "speed") == 7 && led_val(root, 1, "target") == 255,
+                  led_val(root, 3, "speed") == 7 && led_val(root, 1, "target") == 200,
                   "a solid white is not written again");
             led_put(root, 2, "target", 254);
             clock_skip(LAMP_KEEP_S);
@@ -2993,11 +3004,10 @@ int main(void)
             for (int i = 1; i <= 3; i++) { led_put(root, i, "target", 0); led_put(root, i, "pulse_on", 0); }
             clock_skip(LAMP_KEEP_S);
             gflaser_poll();
-            CHECK(led_val(root, 1, "target") == 255 && led_val(root, 2, "target") == 255 &&
-                  led_val(root, 3, "target") == 255, "and it is written once the red has ended");
+            CHECK(leds_white(root, 0), "and it is written once the red has ended");
             cur_state = STATE_HOMING;
             gflaser_poll();
-            CHECK(leds_read(root, 0, 255), "a home moves the machine: the LEDs are solid white");
+            CHECK(leds_white(root, 0), "a home moves the machine: the LEDs are solid white");
             /* A dark lamp that something else lit is put back dark. */
             cur_state = STATE_IDLE;
             gflaser_poll();
@@ -3014,15 +3024,15 @@ int main(void)
             switches(W_CLOSED, W_CLOSED, W_CLOSED, 3);
             cur_state = STATE_HOLD;
             gc_state.modal.spindle[0].state.on = On;
-            CHECK(gflaser_resume_gate() && rearm_pending && leds_read(root, 1800, 200) &&
+            CHECK(gflaser_resume_gate() && rearm_pending && leds_white(root, 1800) &&
                   led_val(root, 1, "speed") == 12 && led_val(root, 2, "speed") == 12 &&
                   led_val(root, 3, "speed") == 12, "the press wait breathes white on all three LEDs");
             gflaser_poll();                     /* the button is up */
-            CHECK(leds_read(root, 1800, 200), "the held machine's lamp does not write over the press wait");
+            CHECK(leds_white(root, 1800), "the held machine's lamp does not write over the press wait");
             for (int i = 1; i <= 3; i++) { led_put(root, i, "pulse_on", 0); led_put(root, i, "target", 0); }
             clock_skip(LAMP_KEEP_S);
             gflaser_poll();
-            CHECK(leds_read(root, 1800, 200), "a press wait written over is put back");
+            CHECK(leds_white(root, 1800), "a press wait written over is put back");
             sw_calls = 0;
             switches(W_PRESSED, W_CLOSED, W_CLOSED, 2);
             gflaser_poll();                     /* the press; the engine has the job */

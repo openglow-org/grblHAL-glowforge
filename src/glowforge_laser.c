@@ -347,6 +347,11 @@ static double wall_s (void)
 typedef enum { Lamp_Off = 0, Lamp_Press, Lamp_Run } lamp_t;
 static int lamp_now = -1;               /* what this process last wrote */
 
+/* The white, breathing or solid: the target of the red, the green and the
+ * blue LED. A breathing LED swings between dark and its own target, so the
+ * white keeps its color through the breath. */
+static const int lamp_white[3] = { 200, 255, 255 };
+
 /* How often the lamp is checked against what it should show (lamp_keep). */
 #ifndef LAMP_KEEP_S
 #define LAMP_KEEP_S 1.0
@@ -381,7 +386,7 @@ static void button_lamp (lamp_t lamp)
         lamp_wr(led, "pulse_on", 0);
         lamp_wr(led, "pulse_off", 0);
         lamp_wr(led, "speed", lamp == Lamp_Press ? 12 : 64);
-        lamp_wr(led, "target", lamp == Lamp_Off ? 0 : lamp == Lamp_Press ? 200 : 255);
+        lamp_wr(led, "target", lamp == Lamp_Off ? 0 : (uint32_t)lamp_white[led - 1]);
         if(lamp == Lamp_Press) {
             lamp_wr(led, "pulse_on", 1800);
             lamp_wr(led, "pulse_off", 1800);
@@ -442,7 +447,8 @@ static void lamp_keep (void)
         return;                         /* the red flash stands */
     bool ok = lamp_now == Lamp_Press ? (p[0] > 0 && p[1] > 0 && p[2] > 0)
             : lamp_now == Lamp_Run ? (p[0] == 0 && p[1] == 0 && p[2] == 0 &&
-                                      t[0] == 255 && t[1] == 255 && t[2] == 255)
+                                      t[0] == lamp_white[0] && t[1] == lamp_white[1] &&
+                                      t[2] == lamp_white[2])
             : (p[0] == 0 && p[1] == 0 && p[2] == 0 && t[0] == 0 && t[1] == 0 && t[2] == 0);
     if(!ok) {
         lamp_t want = (lamp_t)lamp_now;
