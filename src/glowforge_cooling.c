@@ -232,6 +232,15 @@ static _Atomic unsigned rep_answered_gen;
  * (5 s) lets the extension host read the window closed. */
 static _Atomic uint64_t rep_answered_ms;
 #define REPORT_STALE_MS 3000
+/* What a stale reporter's hold is logged with (gfcool_report_ages), all on
+ * the protocol thread: when the last report was handed to the reporter,
+ * when the last poll ran, and the longest gap between two polls with the
+ * time it ended. A gap is kept for POLL_GAP_KEEP_MS, then the next poll's
+ * own gap takes its place. */
+static uint64_t rep_handed_ms;
+static uint64_t poll_last_ms;
+static uint64_t poll_gap_ms, poll_gap_at_ms;
+#define POLL_GAP_KEEP_MS 5000
 /* A host harness that publishes its own verdicts (the GF_VERDICT_FILE test
  * hook, honored only in a null-sink run) stands in for the engine, and
  * runs no listener for the reports unless a case needs one: there a
@@ -413,23 +422,28 @@ static bool report_unanswered;      /* reporter thread: the last report went una
  * engine's status line, or the refused connection) and one at its end, so
  * an arm that then waits on the acknowledgment has its cause in the log.
  * The report's secret is never in it. */
-static void report_note (bool *unanswered, bool ok, bool refused, const char *resp, ssize_t n)
+static void report_episode (bool *unanswered, bool ok, const char *status)
 {
-    if(!ok && !*unanswered) {
-        char status[48] = "no answer";
-        if(refused)
-            snprintf(status, sizeof(status), "connection refused");
-        else if(n > 0) {
-            size_t i = 0;
-            for(; i < (size_t)n && i < sizeof(status) - 1 && resp[i] >= ' ' && resp[i] < 0x7f; i++)
-                status[i] = resp[i];
-            status[i] = '\0';
-        }
+    if(!ok && !*unanswered)
         fflog(LOG_WARNING, "gfcool: a job report was not answered (%s); the arm's acknowledgment "
               "waits on it", status);
-    } else if(ok && *unanswered)
+    else if(ok && *unanswered)
         fflog(LOG_NOTICE, "gfcool: job reports are answered again");
     *unanswered = !ok;
+}
+
+static void report_note (bool *unanswered, bool ok, bool refused, const char *resp, ssize_t n)
+{
+    char status[48] = "no answer";
+    if(refused)
+        snprintf(status, sizeof(status), "connection refused");
+    else if(n > 0) {
+        size_t i = 0;
+        for(; i < (size_t)n && i < sizeof(status) - 1 && resp[i] >= ' ' && resp[i] < 0x7f; i++)
+            status[i] = resp[i];
+        status[i] = '\0';
+    }
+    report_episode(unanswered, ok, status);
 }
 
 static bool report_answered (bool refused, const char *resp, ssize_t n)
@@ -445,12 +459,20 @@ static bool report_answered (bool refused, const char *resp, ssize_t n)
  * connect is non-blocking and bounded by poll - SO_SNDTIMEO does not
  * cover connect(), and a wedged listener (full accept backlog) blocks
  * a plain connect through minutes of SYN retries. True when the engine
- * answered it (report_answered). */
+ * answered it (report_answered). A send that stops before an answer could
+ * be read (no socket, a connection that did not open in its time, a
+ * request that was not written) is an unanswered report like any other,
+ * noted with the step it stopped at. */
 static bool report_send (const char *mode, bool armed)
 {
+    const char *stopped = "no socket";
+    bool noted = false;
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if(fd < 0)
+    if(fd < 0) {
+        report_episode(&report_unanswered, false, stopped);
         return false;
+    }
+    stopped = "the connection did not open";
 
     struct timeval tv = { 0, REPORT_TIMEOUT_MS * 1000 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -472,9 +494,12 @@ static bool report_send (const char *mode, bool armed)
               getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0;
         refused = !up && err == ECONNREFUSED;
     }
-    if(refused)
+    if(refused) {
         answered = report_answered(true, NULL, 0);
+        noted = true;
+    }
     if(up) {
+        stopped = "the request was not written";
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
         char req[288], who[64] = "";
         if(report_secret[0])
@@ -487,9 +512,12 @@ static bool report_send (const char *mode, bool armed)
             char resp[128];
             ssize_t got = read(fd, resp, sizeof(resp));     /* the engine's answer */
             answered = report_answered(false, resp, got);
+            noted = true;
         }
     }
     close(fd);
+    if(!noted)
+        report_episode(&report_unanswered, false, stopped);
     return answered;
 }
 
@@ -562,7 +590,8 @@ static void report_now (void)
     pthread_cond_signal(&rep_cv);
     pthread_mutex_unlock(&rep_mx);
 
-    next_report_ms = mono_ms() + REPORT_PERIOD_MS;
+    rep_handed_ms = mono_ms64();
+    next_report_ms = (uint32_t)rep_handed_ms + REPORT_PERIOD_MS;
 }
 
 /* ---------------------------------------------------------- verdict */
@@ -822,9 +851,28 @@ bool gfcool_run_ack (void)
             atomic_load_explicit(&v_armed, memory_order_relaxed);
 }
 
+/* The age of the engine's last answer. The reporter thread stamps an
+ * answer at any moment: one stamped after the clock was read here is later
+ * than the reading, and its age is zero (the unsigned difference would
+ * read as a long silence). */
+static uint64_t report_age_ms (void)
+{
+    uint64_t now = mono_ms64(), answered = atomic_load(&rep_answered_ms);
+    return answered < now ? now - answered : 0;
+}
+
 bool gfcool_report_stale (void)
 {
-    return mono_ms64() - atomic_load(&rep_answered_ms) > REPORT_STALE_MS;
+    return report_age_ms() > REPORT_STALE_MS;
+}
+
+void gfcool_report_ages (uint32_t *answered_ms, uint32_t *handed_ms, uint32_t *gap_ms)
+{
+    uint64_t age = report_age_ms();
+    uint64_t handed = mono_ms64() - rep_handed_ms;
+    *answered_ms = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
+    *handed_ms = handed > UINT32_MAX ? UINT32_MAX : (uint32_t)handed;
+    *gap_ms = poll_gap_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)poll_gap_ms;
 }
 
 bool gfcool_hold_stands (void)
@@ -835,8 +883,20 @@ bool gfcool_hold_stands (void)
 
 void gfcool_poll (void)
 {
-    uint32_t now = mono_ms();
+    uint64_t now64 = mono_ms64();
+    uint32_t now = (uint32_t)now64;
     bool read_now = (int32_t)(now - next_verdict_ms) >= 0;
+
+    /* The longest gap between two polls (gfcool_report_ages): no report is
+     * handed to the reporter while the protocol thread is away. */
+    if(poll_last_ms != 0) {
+        uint64_t gap = now64 - poll_last_ms;
+        if(gap >= poll_gap_ms || now64 - poll_gap_at_ms > POLL_GAP_KEEP_MS) {
+            poll_gap_ms = gap;
+            poll_gap_at_ms = now64;
+        }
+    }
+    poll_last_ms = now64;
 
     /* The file is read at half the staleness window, so no gap opens
      * between reads. The verdict is enforced on EVERY poll from the

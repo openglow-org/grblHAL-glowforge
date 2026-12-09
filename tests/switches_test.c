@@ -126,7 +126,8 @@ static int test_ioctl (int fd, unsigned long req, ...)
    which gflaser_arming() then reports. */
 static bool gate_takes, gate_rearms, arming_val;
 bool gflaser_arming (void) { return arming_val; }
-bool gflaser_resume_gate (void) { arming_val = gate_takes && gate_rearms; return gate_takes; }
+static int gate_presses;                /* gflaser_resume_press(): a resume asked by the button */
+bool gflaser_resume_press (void) { gate_presses++; arming_val = gate_takes && gate_rearms; return gate_takes; }
 static int operator_holds;              /* gfcool_operator_hold(): the operator's pause */
 void gfcool_operator_hold (void) { operator_holds++; }
 int  gfio_conf_read (const char *k, char *v, size_t n) { (void)k; (void)v; (void)n; return -1; }
@@ -225,6 +226,24 @@ int main (void)
     CHECK(strstr(last_message, "re-arms before it resumes") != NULL && cycle_starts == 0,
           "a resume the gate re-arms says the job re-arms before it resumes");
     gate_takes = gate_rearms = arming_val = false;
+
+    printf("a press in the door state resumes only with the lid closed again:\n");
+
+    /* The door state with the lid open: a press means nothing. With the
+       lid closed again and the job parked it is a resume, through the
+       laser module's gate as the button's own. */
+    gate_presses = cycle_starts = 0;
+    sys.parking_state = Parking_DoorAjar;
+    button_edge(STATE_SAFETY_DOOR);
+    CHECK(gate_presses == 0 && cycle_starts == 0, "a press with the lid open asks for nothing");
+    sys.parking_state = Parking_DoorClosed;
+    button_edge(STATE_SAFETY_DOOR);
+    CHECK(gate_presses == 1 && cycle_starts == 1, "a press with the lid closed again resumes the job");
+    gate_takes = true;
+    button_edge(STATE_SAFETY_DOOR);
+    CHECK(gate_presses == 2 && cycle_starts == 1, "and a resume the gate takes sends no cycle start");
+    gate_takes = false;
+    cycle_starts = 0;
 
     printf("a lid or loop that opens closes an open laser window, at Idle too:\n");
 

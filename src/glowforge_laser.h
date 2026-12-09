@@ -90,3 +90,20 @@ unsigned gflaser_alarm3_count (void);
 // is open. Returns true when the gate took the request (the caller must
 // not enqueue the cycle start), false when the job resumes as it is.
 bool gflaser_resume_gate (void);
+
+// The gate for a resume asked by a press of the machine's button. As
+// gflaser_resume_gate, and a re-arm it starts takes that same press as the
+// operator's consent when the press is still down once the latch is
+// unlocked and has cleared the button latch; a press that ended first
+// leaves the re-arm waiting for the next one.
+bool gflaser_resume_press (void);
+
+// The code that asks for a feed hold says why the job is held, for the
+// button's lamp and the published state: "mcode" for a job held at an
+// M-code. Called with the hold's request; kept until that hold has ended.
+void gflaser_held_because (const char *why);
+
+// What the button's lamp says and why, as the published state carries it.
+// lamp: off, press, run, wait, act, alarm. why: empty, arm, pause, cooling,
+// service, sender, mcode, lid, alarm.
+void gflaser_indication (const char **lamp, const char **why);

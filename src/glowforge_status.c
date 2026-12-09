@@ -81,7 +81,7 @@ static double retry_at;
 static const char *fail_name;       /* the file and the error of the pass that failed */
 static int fail_errno;
 static bool settings_dirty = true;
-static char last_state[704];        /* the state JSON minus ts_mono */
+static char last_state[768];        /* the state JSON minus ts_mono */
 static double next_heartbeat;
 static on_settings_changed_ptr settings_changed_chain;
 
@@ -177,8 +177,11 @@ static bool publish_state (bool force)
         unsigned generation;
         int feed, rapid;
         float gamma;
+        const char *lamp, *why;     /* the indication's words: static strings */
     } seen;
     sys_state_t st_now = state_get();
+    const char *lamp, *why;
+    gflaser_indication(&lamp, &why);
     bool changed = force || st_now != seen.state || (uint8_t)sys.alarm != seen.alarm ||
                    gflaser_alarm3_count() != seen.alarm3 ||
                    serial_client_connected() != seen.connected ||
@@ -186,7 +189,8 @@ static bool publish_state (bool force)
                    gflaser_armed() != seen.armed || gflaser_arming() != seen.arming ||
                    gflaser_gamma() != seen.gamma ||
                    (int)sys.override.feed_rate != seen.feed ||
-                   (int)sys.override.rapid_rate != seen.rapid;
+                   (int)sys.override.rapid_rate != seen.rapid ||
+                   !seen.lamp || strcmp(lamp, seen.lamp) != 0 || strcmp(why, seen.why) != 0;
     if(!changed && mono_s() < next_heartbeat)
         return true;
     seen.state = st_now;
@@ -199,6 +203,8 @@ static bool publish_state (bool force)
     seen.gamma = gflaser_gamma();
     seen.feed = (int)sys.override.feed_rate;
     seen.rapid = (int)sys.override.rapid_rate;
+    seen.lamp = lamp;
+    seen.why = why;
 
     char modals[256] = "";
     cap_len = 0;
@@ -215,6 +221,7 @@ static bool publish_state (bool force)
     char body[sizeof(last_state)];
     snprintf(body, sizeof(body),
         "\"state\":\"%s\",\"alarm\":%d,\"alarm3_raised\":%u,"
+        "\"indication\":{\"lamp\":\"%s\",\"why\":\"%s\"},"
         "\"sender\":{\"connected\":%s,\"generation\":%u,\"for_s\":%.0f,\"peer\":\"%s\"},"
         "\"laser\":{\"armed\":%s,\"arming\":%s,\"model\":\"%s\",\"floor_pct\":%g,\"curve\":\"%s\","
         "\"gamma\":%.2f},"
@@ -222,6 +229,7 @@ static bool publish_state (bool force)
         "\"overrides\":{\"feed\":%d,\"rapid\":%d},"
         "\"driver\":\"%s\"}",
         state_name(st), (int)sys.alarm, seen.alarm3,
+        lamp, why,
         serial_client_connected() ? "true" : "false",
         serial_client_generation(),
         serial_client_connected() ? mono_s() - serial_client_since() : 0.0,

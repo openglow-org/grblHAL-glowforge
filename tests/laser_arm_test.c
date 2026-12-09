@@ -78,12 +78,17 @@
   grace.
 
   And the button lamp as the LEDs read it (GF_LED_ROOT, a scratch tree):
-  breathing white while a press is waited for, solid white while the
-  machine moves, dark otherwise, each write stopping a pulse first, and a
-  lamp that something else changed written back. The driver's clock is
+  breathing white while a press is waited for (the arm, the re-arm, a held
+  job a press resumes), solid white while the machine moves, solid amber
+  under a cooling hold, blinking amber while a held job waits on something
+  away from the button, solid red in an alarm, dark otherwise, each write
+  stopping a pulse first, and a lamp that something else changed written
+  back. The lamp and its reason as the published state names them
+  (gflaser_indication). The driver's clock is
   stepped past a deadline (clock_skip), never slept through.
 */
 #include <math.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -105,6 +110,9 @@
  * below), and what it was at the moment a press was read. */
 static int lamp_now;
 static int lamp_at_press = -2;
+/* The reason the published state gives with the lamp, read at the press. */
+void gflaser_indication(const char **lamp, const char **why);
+static const char *why_at_press = "";
 
 /* --- controllable + observable stubs (defined before the include so the
    driver source links against them) ------------------------------------ */
@@ -246,8 +254,12 @@ bool gfsw_available(void) { return sw_present; }
 void gfsw_button_consumed(void) {}
 static bool cancel_pending_val;         /* gfsw_cancel_pending(): a lid cancel in flight */
 bool gfsw_cancel_pending(void) { return cancel_pending_val; }
+static bool released_val;               /* gfrelease_active(): the motors are released */
+bool gfrelease_active(void) { return released_val; }
 static bool report_stale_val;           /* gfcool_report_stale(): no report answered for 3 s */
 bool gfcool_report_stale(void) { return report_stale_val; }
+void gfcool_report_ages(uint32_t *answered_ms, uint32_t *handed_ms, uint32_t *gap_ms)
+{ *answered_ms = 3456; *handed_ms = 789; *gap_ms = 2345; }
 static int operator_holds;              /* gfcool_operator_hold() calls */
 void gfcool_operator_hold(void) { operator_holds++; }
 /* Events under the button wait, keyed to the switch reads (< 0 = off):
@@ -273,8 +285,11 @@ bool gfsw_read_raw(uint8_t *sw)
     if (stop_at_read >= 0 && sw_calls == stop_at_read)
         stop_landed = true;
     sw_calls++;
-    if (sw_script[i] & (1u << 2))       /* the button's bit (SW_BIT_BUTTON, defined below) */
+    if (sw_script[i] & (1u << 2)) {     /* the button's bit (SW_BIT_BUTTON, defined below) */
+        const char *lamp;
         lamp_at_press = lamp_now;
+        gflaser_indication(&lamp, &why_at_press);
+    }
     sw[0] = (uint8_t)sw_script[i];
     sw[1] = (uint8_t)(sw_script[i] >> 8);
     return ok;
@@ -359,11 +374,18 @@ void gf_stream_laser_model(uint32_t period, uint32_t min_ticks) { dose_min_last 
 void serial_poll(void) {}
 void serial_wait(long us) { (void)us; }
 static int status_logs;                 /* the state publisher's log lines */
+static char stale_log[256];             /* the line a stale reporter's hold is logged with */
 void fflog(int prio, const char *fmt, ...)
 {
     (void)prio;
     if (fmt && !strncmp(fmt, "gfstatus:", 9))
         status_logs++;
+    if (fmt && !strncmp(fmt, "gflaser: no job report answered", 31)) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(stale_log, sizeof(stale_log), fmt, ap);
+        va_end(ap);
+    }
 }
 void gfhome_reference_z(float z_mm, int below, int above) { (void)z_mm; (void)below; (void)above; }
 static unsigned client_gen = 1;     /* bumped to model a sender change */
@@ -464,7 +486,8 @@ static uint_fast16_t test_clear_bits(volatile uint_fast16_t *value, uint_fast16_
     return was;
 }
 /* What the state publisher reads besides the laser module. */
-bool serial_client_connected(void) { return false; }
+static bool sender_connected_val;      /* serial_client_connected(): a sender holds the port */
+bool serial_client_connected(void) { return sender_connected_val; }
 double serial_client_since(void) { return 0.0; }
 const char *serial_client_peer(void) { return ""; }
 static bool tx_blocked_val;             /* serial_tx_blocked(): a write waits on the TX ring */
@@ -620,6 +643,25 @@ static bool leds_white(const char *root, int pulse)
     return true;
 }
 
+/* The three LEDs read these targets, and these pulses (on and off). */
+static bool leds_look(const char *root, int r, int g, int b, int pr, int pg, int pb)
+{
+    const int t[3] = { r, g, b }, p[3] = { pr, pg, pb };
+    for (int i = 1; i <= 3; i++)
+        if (led_val(root, i, "pulse_on") != p[i - 1] || led_val(root, i, "pulse_off") != p[i - 1] ||
+            led_val(root, i, "target") != t[i - 1])
+            return false;
+    return true;
+}
+
+/* The lamp and its reason, as the published state names them. */
+static bool says(const char *lamp, const char *why)
+{
+    const char *l, *w;
+    gflaser_indication(&l, &w);
+    return strcmp(l, lamp) == 0 && strcmp(w, why) == 0;
+}
+
 /* A handler that registered for the end of a home before the module did. */
 static int homed_calls;
 static axes_signals_t homed_cycle;
@@ -721,6 +763,8 @@ static void reset_state(void)
     feed_holds = 0;
     cancel_pending_val = false;
     report_stale_val = false;
+    sender_connected_val = true;
+    released_val = false;
     atomic_store(&arm_hold_cancel, false);
     atomic_store(&reset_closing, false);
     conf_model_val = NULL;
@@ -1902,6 +1946,8 @@ int main(void)
         snprintf(want, sizeof(want), "\"alarm3_raised\":%u,", k1 + 1);
         CHECK(gflaser_alarm3_count() == k1 + 1 && strstr(body, want) != NULL,
               "a raise under a standing alarm 3 is published at once, as alarm3_raised");
+        CHECK(strstr(body, "\"indication\":{\"lamp\":\"alarm\",\"why\":\"alarm\"},") != NULL,
+              "the published state carries the lamp and its reason");
         active = false;
         unlink(path);
         rmdir(dir);
@@ -2021,9 +2067,12 @@ int main(void)
     CHECK(gflaser_arm(), "armed");
     cur_state = STATE_CYCLE;
     report_stale_val = true;
+    stale_log[0] = '\0';
     gflaser_poll();
     CHECK(!laser_ok && latch_locked_last && !fire_gate_last && feed_holds == 1,
           "the job is held, the window closed and the latch locked");
+    CHECK(strstr(stale_log, "3456 ms") && strstr(stale_log, "789 ms") && strstr(stale_log, "2345 ms"),
+          "and its log line carries the last answer's age, the last report's, and the longest poll gap");
 
     printf("a press made under a reservation of the button, or one the latch did not take:\n");
 
@@ -2616,6 +2665,9 @@ int main(void)
             hold_taken = gflaser_feed_hold_cancels_arm();   /* the pause, before the press */
             gflaser_poll();
             CHECK(!rearm_pending && lamp_now == Lamp_Off, "the re-arm ends on the poll after the hold");
+            gflaser_poll();
+            CHECK(lamp_now == Lamp_Press && says("press", "pause"),
+                  "and the held job breathes for a press again on the next");
         }
         switches(W_PRESSED, W_CLOSED, W_CLOSED, 2);
         gflaser_poll();                 /* the press */
@@ -2657,6 +2709,7 @@ int main(void)
     gc_state.modal.spindle[0].state.on = On;
     conf_button_timeout = 1.0f;         /* inside the acknowledgment's budget (15 s of grace) */
     CHECK(gflaser_resume_gate() && rearm_pending && lamp_now == Lamp_Press, "the resume gate starts the re-arm");
+    CHECK(says("press", "pause"), "the re-arm's press wait is published as a press for a paused job");
     gflaser_poll();                     /* the button is up: the next press counts */
     ack_hold = 3;                       /* the engine takes the job three polls later */
     ack_calls = 0;
@@ -2703,6 +2756,72 @@ int main(void)
         gflaser_poll();
     CHECK(laser_ok && said("laser armed") == 1 && cycle_starts == 1 && suspend_entries == 0,
           "a button held through the acknowledgment arms once, resumes once, pumps nothing");
+    gc_state.modal.spindle[0].state.on = Off;
+
+    printf("the press that asks for a re-arm is its consent while it is still down:\n");
+
+    /* The button's own press started the re-arm and is still down under
+       the unlock, the button latch cleared by it: it is the consent, and
+       no second press is asked for. */
+    reset_state();
+    script(true, true, 2);
+    switches(W_PRESSED, W_PRESSED, W_PRESSED, 1);
+    cur_state = STATE_HOLD;
+    gc_state.modal.spindle[0].state.on = On;
+    hw_active = true;
+    rd_button_latch = "0";
+    CHECK(gflaser_resume_press() && rearm_pending && !laser_ok && !latch_locked_last,
+          "the press's resume unlocks the latch and starts the re-arm, the window closed");
+    for (int i = 0; i < 4; i++)
+        gflaser_poll();
+    CHECK(laser_ok && !rearm_pending && cycle_starts == 1 && said("laser armed") == 1,
+          "still down with the button latch clear, the one press arms and resumes");
+
+    /* The same press with the button latch still set did nothing at the
+       laser: the re-arm waits, and the next press, which clears it, is
+       the consent. */
+    reset_state();
+    script(true, true, 2);
+    switches(W_PRESSED, W_PRESSED, W_PRESSED, 1);
+    cur_state = STATE_HOLD;
+    gc_state.modal.spindle[0].state.on = On;
+    hw_active = true;
+    rd_button_latch = "1";
+    CHECK(gflaser_resume_press() && rearm_pending, "the press's resume starts the re-arm");
+    for (int i = 0; i < 4; i++)
+        gflaser_poll();
+    CHECK(!laser_ok && rearm_pending && cycle_starts == 0 && alarms_raised == 0,
+          "a press that left the button latch set is no consent: the re-arm waits, the job held");
+    switches(W_CLOSED, W_CLOSED, W_CLOSED, 1);
+    gflaser_poll();
+    rd_button_latch = "0";
+    switches(W_PRESSED, W_PRESSED, W_PRESSED, 1);
+    for (int i = 0; i < 4; i++)
+        gflaser_poll();
+    CHECK(laser_ok && cycle_starts == 1 && said("laser armed") == 1,
+          "the next press, which clears it, arms and resumes");
+
+    /* A resume the sender asked for, with the button down: a button down
+       is no press, whatever the button latch reads. */
+    reset_state();
+    script(true, true, 2);
+    switches(W_PRESSED, W_PRESSED, W_PRESSED, 1);
+    cur_state = STATE_HOLD;
+    gc_state.modal.spindle[0].state.on = On;
+    hw_active = true;
+    rd_button_latch = "0";
+    CHECK(gflaser_resume_gate() && rearm_pending, "the sender's resume starts the re-arm");
+    for (int i = 0; i < 4; i++)
+        gflaser_poll();
+    CHECK(!laser_ok && rearm_pending && cycle_starts == 0,
+          "a button down at a sender's resume is no consent");
+    switches(W_CLOSED, W_CLOSED, W_CLOSED, 1);
+    gflaser_poll();
+    switches(W_PRESSED, W_PRESSED, W_PRESSED, 1);
+    for (int i = 0; i < 4; i++)
+        gflaser_poll();
+    CHECK(laser_ok && cycle_starts == 1, "the press after its release is");
+    hw_active = false;
     gc_state.modal.spindle[0].state.on = Off;
 
     /* Case S22 - the other ends of the wait for the acknowledgment, each
@@ -2913,6 +3032,7 @@ int main(void)
     switches(W_CLOSED, W_CLOSED, W_PRESSED, 3);
     CHECK(gflaser_arm() && laser_ok, "the press arms");
     CHECK(lamp_at_press == Lamp_Press, "the button breathes white while it waits for the press");
+    CHECK(strcmp(why_at_press, "arm") == 0, "published as a press for the arm");
     CHECK(lamp_now == Lamp_Off, "and stops at the press");
     gflaser_disarm();
 
@@ -2920,16 +3040,89 @@ int main(void)
     reset_state();
     cur_state = STATE_CYCLE;
     gflaser_poll();
-    CHECK(lamp_now == Lamp_Run, "the button is solid white while the machine moves");
+    CHECK(lamp_now == Lamp_Run && says("run", ""), "the button is solid white while the machine moves");
     cur_state = STATE_JOG;
     gflaser_poll();
     CHECK(lamp_now == Lamp_Run, "a jog moves the machine too");
-    cur_state = STATE_HOLD;
-    gflaser_poll();
-    CHECK(lamp_now == Lamp_Off, "a held machine is not moving");
     cur_state = STATE_IDLE;
     gflaser_poll();
-    CHECK(lamp_now == Lamp_Off, "and neither is an idle one");
+    CHECK(lamp_now == Lamp_Off && says("off", ""), "an idle machine asks nothing: the button is dark");
+
+    /* A held job: breathing white when a press resumes it, amber when a
+       press does not. */
+    cur_state = STATE_HOLD;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Press && says("press", "pause"), "a held job a press resumes breathes white");
+    pause_val = true;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Wait && says("wait", "cooling"), "a job the cooling verdict holds is solid amber");
+    button_reserved_val = true;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Off && says("off", ""), "a reserved button is left dark");
+    button_reserved_val = false;
+    pause_val = false;
+    verdict_fire_ok_val = false;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Act && says("act", "service"), "a held job with no fresh verdict blinks amber");
+    verdict_fire_ok_val = true;
+    report_stale_val = true;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Act && says("act", "service"), "and so does one whose reports go unanswered");
+    report_stale_val = false;
+    sender_connected_val = false;
+    pause_val = true;                   /* the sender's absence comes first */
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Act && says("act", "sender"), "a held job with no sender blinks amber");
+    sender_connected_val = true;
+    pause_val = false;
+    gflaser_held_because("mcode");
+    cur_state = STATE_CYCLE;            /* the hold it asked for has not landed */
+    gflaser_poll();
+    cur_state = STATE_HOLD;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Act && says("act", "mcode"), "a job held at an M-code blinks amber");
+    clock_skip(HELD_WHY_S + 1.0);
+    gflaser_poll();
+    CHECK(says("act", "mcode"), "for as long as that hold stands");
+    cur_state = STATE_CYCLE;
+    gflaser_poll();
+    cur_state = STATE_HOLD;
+    gflaser_poll();
+    CHECK(says("press", "pause"), "and a later hold is not that one");
+    gflaser_held_because("mcode");      /* a hold that never comes */
+    cur_state = STATE_IDLE;
+    clock_skip(HELD_WHY_S + 0.1);
+    gflaser_poll();
+    cur_state = STATE_HOLD;
+    gflaser_poll();
+    CHECK(says("press", "pause"), "a reason whose hold never came is dropped");
+
+    /* The door, and an alarm. */
+    cur_state = STATE_SAFETY_DOOR;
+    sys.parking_state = Parking_DoorAjar;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Act && says("act", "lid"), "the door state with the lid open blinks amber");
+    cancel_pending_val = true;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Run, "a door the lid policy cancels the job on is the machine at work");
+    cancel_pending_val = false;
+    sys.parking_state = Parking_DoorClosed;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Press && says("press", "pause"),
+          "the lid closed again, the job breathes white for the press that resumes it");
+    sender_connected_val = false;
+    gflaser_poll();
+    CHECK(says("act", "sender"), "and it is held as any other job: with no sender it blinks amber");
+    sender_connected_val = true;
+    cur_state = STATE_ALARM;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Alarm && says("alarm", "alarm"), "an alarm is solid red");
+    released_val = true;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Off && says("off", ""), "the alarm a release of the motors holds leaves the button dark");
+    released_val = false;
+    cur_state = STATE_IDLE;
+    gflaser_poll();
 
     /* An unacknowledged fault: the same refusal, with words that point at the panel. */
     reset_state();
@@ -2992,9 +3185,9 @@ int main(void)
             /* A change of the machine's state under the red flash: the lamp
                is recorded, not written over the red, and written once the
                red has ended. */
-            cur_state = STATE_HOLD;
+            cur_state = STATE_IDLE;
             gflaser_poll();
-            CHECK(lamp_now == Lamp_Off && led_val(root, 1, "target") == 0, "a held machine writes the lamp dark");
+            CHECK(lamp_now == Lamp_Off && led_val(root, 1, "target") == 0, "an idle machine writes the lamp dark");
             led_put(root, 1, "pulse_on", 1000); led_put(root, 1, "target", 255);
             cur_state = STATE_CYCLE;
             gflaser_poll();
@@ -3015,6 +3208,42 @@ int main(void)
             clock_skip(LAMP_KEEP_S);
             gflaser_poll();
             CHECK(leds_read(root, 0, 0), "a dark lamp lit by something else is written dark again");
+            /* The amber and the red as the LEDs read them: a pulse only on
+               an LED with a target, and an amber written over put back. */
+            cur_state = STATE_HOLD;
+            pause_val = true;
+            gflaser_poll();
+            CHECK(leds_look(root, 255, 110, 0, 0, 0, 0) && led_val(root, 1, "speed") == 64,
+                  "the cooling hold's lamp is solid amber");
+            led_put(root, 2, "target", 0);
+            clock_skip(LAMP_KEEP_S);
+            gflaser_poll();
+            CHECK(leds_look(root, 255, 110, 0, 0, 0, 0), "an amber written over is put back");
+            pause_val = false;
+            sender_connected_val = false;
+            gflaser_poll();
+            CHECK(leds_look(root, 255, 110, 0, 350, 350, 0) && led_val(root, 1, "speed") == 160,
+                  "the lamp for something away from the button blinks amber, the blue LED with no pulse");
+            clock_skip(LAMP_KEEP_S);
+            led_put(root, 1, "speed", 7);
+            gflaser_poll();
+            CHECK(led_val(root, 1, "speed") == 7, "a blinking amber as it stands is not written again");
+            sender_connected_val = true;
+            cur_state = STATE_ALARM;
+            gflaser_poll();
+            CHECK(leds_look(root, 255, 0, 0, 0, 0, 0), "an alarm's lamp is solid red");
+            /* The engine's flash over the solid red: left alone, and the red
+               written again once the flash has ended. */
+            led_put(root, 1, "pulse_on", 250);
+            clock_skip(LAMP_KEEP_S);
+            gflaser_poll();
+            CHECK(led_val(root, 1, "pulse_on") == 250, "the engine's flash over an alarm is not written over");
+            for (int i = 1; i <= 3; i++) { led_put(root, i, "target", 0); led_put(root, i, "pulse_on", 0); }
+            clock_skip(LAMP_KEEP_S);
+            gflaser_poll();
+            CHECK(leds_look(root, 255, 0, 0, 0, 0, 0), "and the alarm's red is written once the flash has ended");
+            cur_state = STATE_IDLE;
+            gflaser_poll();
             /* The re-arm's press wait: all three LEDs breathe white, the held
                machine's own lamp (dark) does not overwrite them, a breath
                written over is put back, and the press leaves them dark with

@@ -40,6 +40,7 @@
 #include "fflog.h"
 #include "glowforge_homing.h"
 #include "glowforge_io.h"
+#include "glowforge_laser.h"
 #include "serial.h"
 #include "stepper_stream.h"
 
@@ -151,8 +152,10 @@ static void hold_job (const char *msg)
 {
     report_message(msg, Message_Warning);
     fflog(LOG_WARNING, "tray: %s", msg);
-    if(!serial_injected_line_runs())
+    if(!serial_injected_line_runs()) {
+        gflaser_held_because("mcode");
         system_set_exec_state_flag(EXEC_FEED_HOLD);
+    }
 }
 
 /* The switch itself: the marker first, so a mode that could not be saved

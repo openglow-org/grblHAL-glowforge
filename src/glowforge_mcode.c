@@ -34,6 +34,7 @@
   SPDX-License-Identifier: GPL-3.0-or-later
 */
 #include "glowforge_mcode.h"
+#include "glowforge_laser.h"
 #include "fflog.h"
 #include "stepper_stream.h"
 
@@ -167,6 +168,7 @@ static void hold_job (const char *msg)
 {
     report_message(msg, Message_Warning);
     fflog(LOG_WARNING, "mcode: %s", msg);
+    gflaser_held_because("mcode");
     system_set_exec_state_flag(EXEC_FEED_HOLD);
 }
 

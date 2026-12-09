@@ -47,8 +47,14 @@
     it at once, and a verdict read gives it again only when it began after
     the engine answered that window's report (its 200; a refused report
     answers only a harness that publishes its own verdicts);
-  - no report answered for 3 s reads as a stale reporter, and an episode
-    of unanswered reports is logged once at its start and once at its end;
+  - no report answered for 3 s reads as a stale reporter, an answer the
+    reporter stamps after the check has read its clock reads fresh, and
+    the hold's log gets the last answer's age, the last report's, and the
+    longest gap between two polls in the last 5 s;
+  - an episode of unanswered reports is logged once at its start and once
+    at its end, and a send that stops before an answer could be read (no
+    socket, a connection that does not open, a request that is not
+    written) is an unanswered report too;
   - a report secret that is not 32 hex digits is dropped and said once;
   - the verdict's reason goes to the sender once per change, and its
     latest warning once per change of the warning's number, the one
@@ -56,6 +62,7 @@
 */
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -109,6 +116,11 @@ void fflog (int prio, const char *fmt, ...)
 static long long clock_offset_ms;
 static int clock_frozen;
 static struct timespec clock_base;
+/* A case that sets answer_after_read has the reporter stamp an answer
+   right after the test thread's next read of the clock, a millisecond
+   later than that reading. */
+static int answer_after_read;
+static void answer_stamped_after (const struct timespec *ts);
 static int offset_clock_gettime (clockid_t id, struct timespec *ts)
 {
     int r = clock_gettime(id, ts);
@@ -117,9 +129,43 @@ static int offset_clock_gettime (clockid_t id, struct timespec *ts)
     long long ns = (long long)ts->tv_sec * 1000000000LL + ts->tv_nsec + clock_offset_ms * 1000000LL;
     ts->tv_sec = (time_t)(ns / 1000000000LL);
     ts->tv_nsec = (long)(ns % 1000000000LL);
+    if(answer_after_read && id == CLOCK_MONOTONIC && pthread_equal(pthread_self(), main_tid)) {
+        answer_after_read = 0;
+        answer_stamped_after(ts);
+    }
     return r;
 }
 #define clock_gettime offset_clock_gettime
+
+/* The reporter's send, stopped at a step when the test thread asks for it:
+   no socket, a connection that does not open, a request that is not
+   written. Every other call goes to the system's. */
+#include <sys/socket.h>
+#include <errno.h>
+#include <unistd.h>
+static int stop_socket, stop_connect, stop_write;
+static int test_socket (int domain, int type, int proto)
+{
+    if(stop_socket && pthread_equal(pthread_self(), main_tid)) {
+        errno = EMFILE;
+        return -1;
+    }
+    return socket(domain, type, proto);
+}
+static int test_connect (int fd, const struct sockaddr *sa, socklen_t len)
+{
+    if(pthread_equal(pthread_self(), main_tid)) {
+        if(stop_connect) {
+            errno = ENETUNREACH;
+            return -1;
+        }
+        if(stop_write)
+            return 0;               /* open, as far as the send can tell: its write fails (EPIPE) */
+    }
+    return connect(fd, sa, len);
+}
+#define socket(d, t, p) test_socket(d, t, p)
+#define connect(f, a, l) test_connect(f, a, l)
 
 /* A read of the verdict file that takes its time: when a case sets
    slow_read, the next fopen moves the clock on 20 ms and records what the
@@ -133,6 +179,13 @@ static FILE *slow_fopen (const char *path, const char *mode);
 
 /* --- driver source under test ---------------------------------------- */
 #include "../src/glowforge_cooling.c"
+
+#undef socket
+#undef connect
+static void answer_stamped_after (const struct timespec *ts)
+{
+    atomic_store(&rep_answered_ms, (uint64_t)ts->tv_sec * 1000 + (uint64_t)ts->tv_nsec / 1000000 + 1);
+}
 
 #undef fopen
 static FILE *slow_fopen (const char *path, const char *mode)
@@ -1045,6 +1098,27 @@ int main (void)
         struct timespec settle = { 0, 100 * 1000000L };
         nanosleep(&settle, NULL);       /* a send already under way ends */
     }
+    {
+        /* A send that stops before an answer could be read is an unanswered
+           report too: each of the three stops starts an episode. (The
+           reporter thread is idle here: nothing hands it a report.) */
+        static const struct { int *stop; const char *what; } stops[] = {
+            { &stop_socket, "a send with no socket is an unanswered report, and logged" },
+            { &stop_connect, "a send whose connection does not open is an unanswered report, and logged" },
+            { &stop_write, "a send whose request is not written is an unanswered report, and logged" },
+        };
+        bool was = report_unanswered;
+        signal(SIGPIPE, SIG_IGN);       /* the write to a socket that never connected */
+        for(int i = 0; i < 3; i++) {
+            report_unanswered = false;
+            int l0 = main_logs;
+            *stops[i].stop = 1;
+            bool sent = report_send("run", true);
+            *stops[i].stop = 0;
+            CHECK(!sent && report_unanswered && main_logs == l0 + 1, stops[i].what);
+        }
+        report_unanswered = was;
+    }
 
     /* A window's change clears the acknowledgment read for the last one at
        once, and a read gives it again only once it began after the engine
@@ -1068,6 +1142,55 @@ int main (void)
     CHECK(gfcool_report_stale(), "no report answered for 3 s reads stale");
     atomic_store(&rep_answered_ms, mono_ms64());
     CHECK(!gfcool_report_stale(), "an answered report reads fresh");
+    /* The reporter thread stamps its answer between the check's read of
+       the clock and its read of the stamp: the answer is a millisecond
+       newer than the clock's reading, and fresh. */
+    answer_after_read = 1;
+    CHECK(!gfcool_report_stale(), "an answer stamped after the check read its clock reads fresh");
+
+    /* What the hold is logged with. The engine's last answer at T; polls
+       at T, T + 400, T + 2900 and T + 3000, a report handed over at T and,
+       its period up, at T + 2900 (the reports go unanswered: the harness
+       answers none here). At T + 3600 the answer is 3600 ms old, the last
+       report 700 ms, and the longest gap between two polls is 2500 ms, the
+       100 ms gap after it notwithstanding. */
+    reset_state();
+    clock_gettime(CLOCK_MONOTONIC, &clock_base);
+    clock_frozen = 1;
+    poll_last_ms = poll_gap_ms = poll_gap_at_ms = 0;
+    atomic_store(&rep_answered_ms, mono_ms64());
+    next_report_ms = mono_ms();
+    gfcool_poll();
+    static const int poll_steps_ms[] = { 400, 2500, 100 };
+    for(int i = 0; i < 3; i++) {
+        clock_offset_ms += poll_steps_ms[i];
+        gfcool_poll();
+    }
+    clock_offset_ms += 600;
+    uint32_t age_answer, age_handed, gap;
+    gfcool_report_ages(&age_answer, &age_handed, &gap);
+    CHECK(age_answer == 3600 && age_handed == 700 && gap == 2500,
+          "the hold's log gets the last answer's age, the last report's, and the longest poll gap");
+    /* The gap is kept 5 s: polls a second apart after it leave it standing
+       at T + 7600, 4.7 s after it ended, and the poll at T + 8600 puts its
+       own gap in its place. */
+    for(int i = 0; i < 4; i++) {
+        clock_offset_ms += 1000;
+        gfcool_poll();
+    }
+    gfcool_report_ages(&age_answer, &age_handed, &gap);
+    bool kept = gap == 2500;
+    clock_offset_ms += 1000;
+    gfcool_poll();
+    gfcool_report_ages(&age_answer, &age_handed, &gap);
+    CHECK(kept && gap == 1000, "a poll gap is kept for 5 s, then the next poll's own takes its place");
+    clock_frozen = 0;
+    clock_offset_ms = 0;
+    poll_last_ms = 0;                   /* the clock is moved back: the next poll measures no gap */
+    {
+        struct timespec settle = { 0, 100 * 1000000L };
+        nanosleep(&settle, NULL);       /* the sends those polls handed over end */
+    }
     harness_engine = true;
 
     printf("the engine's reason and its latest warning, relayed to the sender:\n");

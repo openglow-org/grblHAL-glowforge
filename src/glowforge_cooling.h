@@ -73,6 +73,12 @@ bool gfcool_run_ack (void);
 // open window on it (glowforge_laser.c), before the engine's own silence
 // bound (5 s) lets the extension host read the window closed.
 bool gfcool_report_stale (void);
+// What that hold is logged with, in milliseconds: how long ago the engine
+// last answered a report, how long ago the last report was handed to the
+// reporter, and the longest gap between two polls of this client in the
+// last seconds (no report is handed over while the protocol thread is
+// away from its poll). Protocol thread only.
+void gfcool_report_ages (uint32_t *answered_ms, uint32_t *handed_ms, uint32_t *gap_ms);
 
 // A failure waits for the operator's Acknowledge on the control panel: a
 // fresh verdict whose ack_wait field is true, or whose name is ACK (the
