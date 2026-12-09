@@ -3270,6 +3270,27 @@ int main(void)
             gc_state.modal.spindle[0].state.on = Off;
             cur_state = STATE_IDLE;
             gflaser_poll();
+            /* The engine's smoke-clear light, solid sky blue: a dark lamp
+               leaves it standing, another solid color under a dark lamp is
+               put out, and a lamp of the controller's own is put back over
+               it. */
+            CHECK(lamp_now == Lamp_Off, "an idle machine's lamp is dark");
+            led_put(root, 2, "target", 128); led_put(root, 3, "target", 255);
+            clock_skip(LAMP_KEEP_S);
+            gflaser_poll();
+            CHECK(leds_look(root, 0, 128, 255, 0, 0, 0), "a dark lamp leaves the engine's sky blue standing");
+            led_put(root, 2, "target", 129);
+            clock_skip(LAMP_KEEP_S);
+            gflaser_poll();
+            CHECK(leds_read(root, 0, 0), "another solid color under a dark lamp is put out");
+            cur_state = STATE_CYCLE;
+            gflaser_poll();
+            led_put(root, 1, "target", 0); led_put(root, 2, "target", 128); led_put(root, 3, "target", 255);
+            clock_skip(LAMP_KEEP_S);
+            gflaser_poll();
+            CHECK(leds_white(root, 0), "the machine's own lamp is put back over the sky blue");
+            cur_state = STATE_IDLE;
+            gflaser_poll();
             for (int i = 1; i <= 3; i++) {
                 snprintf(f, sizeof(f), "rm -rf %s/button_led_%d", root, i);
                 if (system(f) != 0) { /* scratch */ }

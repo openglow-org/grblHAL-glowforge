@@ -454,6 +454,13 @@ static bool lamp_red (const int p[3], const int t[3])
     return p[0] > 0 && p[1] <= 0 && p[2] <= 0 && t[1] <= 0 && t[2] <= 0;
 }
 
+/* The engine's smoke-clear light: solid sky blue (red 0, green 128, blue
+ * 255), nothing pulsing. */
+static bool lamp_smoke (const int p[3], const int t[3])
+{
+    return p[0] == 0 && p[1] == 0 && p[2] == 0 && t[0] == 0 && t[1] == 128 && t[2] == 255;
+}
+
 /* The LEDs read as this lamp: each LED the lamp pulses is pulsing, and each
  * other LED has no pulse and the lamp's target. */
 static bool lamp_stands (lamp_t lamp, const int p[3], const int t[3])
@@ -472,7 +479,9 @@ static bool lamp_stands (lamp_t lamp, const int p[3], const int t[3])
 /* The lamp put back when something else wrote over it: the engine's red
  * flash, once it ends, leaves the button dark, and a press wait under it
  * must not look like no wait at all. Checked once a second; never written
- * over the red flash itself, which is the engine's to end. */
+ * over the red flash itself, which is the engine's to end. A dark lamp
+ * leaves the engine's smoke-clear light standing too: the controller has
+ * no light of its own to put back there. */
 static void lamp_keep (void)
 {
     static double next_at;
@@ -485,6 +494,8 @@ static void lamp_keep (void)
         return;                         /* unreadable: nothing to judge */
     if(lamp_red(p, t))
         return;                         /* the red flash stands */
+    if(lamp_now == Lamp_Off && lamp_smoke(p, t))
+        return;                         /* the smoke clear's light, under a dark lamp */
     if(!lamp_stands((lamp_t)lamp_now, p, t)) {
         lamp_t want = (lamp_t)lamp_now;
         lamp_now = -1;
