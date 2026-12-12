@@ -385,7 +385,8 @@ static void button_edge (sys_state_t st)
         gfcool_operator_hold();     /* the operator's pause: a cooling hold asked in this pass is theirs */
         protocol_enqueue_realtime_command(CMD_FEED_HOLD);
         report_message("button pressed - job paused", Message_Info);
-    } else if(st == STATE_HOLD || (st == STATE_SAFETY_DOOR && sys.parking_state == Parking_DoorClosed)) {
+    } else if((st == STATE_HOLD && sys.holding_state != Hold_Pending) ||
+              (st == STATE_SAFETY_DOOR && sys.parking_state == Parking_DoorClosed)) {
         if(gflaser_resume_press()) {
             if(gflaser_arming())        /* the gate's own refusal said why otherwise */
                 report_message("button pressed - the job re-arms before it resumes", Message_Info);
@@ -394,8 +395,9 @@ static void button_edge (sys_state_t st)
             report_message("button pressed - job resumed", Message_Info);
         }
     }
-    /* Idle, jog, homing, a door with the lid open, alarm: a press means
-     * nothing here. */
+    /* Idle, jog, homing, a hold whose head still decelerates (the core
+     * takes no cycle start before it has stopped), a door with the lid
+     * open, alarm: a press means nothing here. */
 }
 
 /* --- the door: cancel policy --------------------------------------------- */

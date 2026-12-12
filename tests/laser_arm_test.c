@@ -3008,9 +3008,14 @@ int main(void)
     gflaser_poll();
     CHECK(lamp_now == Lamp_Off && says("off", ""), "an idle machine asks nothing: off");
 
-    /* A held job outside the window: press when a press resumes it by a
-       new arm, wait or act when a press does not. */
+    /* A held job outside the window: run while its head still decelerates,
+       then press when a press resumes it by a new arm, wait or act when a
+       press does not. */
     cur_state = STATE_HOLD;
+    sys.holding_state = Hold_Pending;
+    gflaser_poll();
+    CHECK(lamp_now == Lamp_Run && says("run", ""), "a hold whose head still decelerates is run: no press is asked for yet");
+    sys.holding_state = Hold_Complete;
     gflaser_poll();
     CHECK(lamp_now == Lamp_Press && says("press", "pause"), "a held job a press arms and resumes is press");
     pause_val = true;

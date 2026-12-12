@@ -227,6 +227,16 @@ int main (void)
           "a resume the gate re-arms says the job re-arms before it resumes");
     gate_takes = gate_rearms = arming_val = false;
 
+    /* A hold whose head still decelerates: the core takes no cycle start
+       before the head has stopped, so a press asks for nothing. */
+    gate_presses = cycle_starts = 0;
+    last_message[0] = '\0';
+    sys.holding_state = Hold_Pending;
+    button_edge(STATE_HOLD);
+    CHECK(gate_presses == 0 && cycle_starts == 0 && last_message[0] == '\0',
+          "a press while the hold still decelerates asks for nothing and says nothing");
+    sys.holding_state = Hold_Complete;
+
     printf("a press in the door state resumes only with the lid closed again:\n");
 
     /* The door state with the lid open: a press means nothing. With the

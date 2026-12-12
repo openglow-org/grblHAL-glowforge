@@ -382,7 +382,9 @@ void gflaser_held_because (const char *why)
 /* The lamp for the machine's state, and why (the published state's words).
  * Inside the armed window the lamp is armed, moving or not, and a held job
  * a press resumes is resume. Outside it a move is run, and a held job a
- * press resumes, by a new arm through the resume gate, is press. A held
+ * press resumes, by a new arm through the resume gate, is press. A hold
+ * whose head still decelerates is a move: the core takes no cycle start
+ * before the head has stopped, so no press is asked for until then. A held
  * job a press does not resume is wait while the cooling verdict holds it
  * (the hold ends by itself) and act while what it waits for is somewhere
  * else. A release of the motors holds its own alarm by the operator's
@@ -403,7 +405,8 @@ static lamp_t lamp_for (sys_state_t st, const char **why)
         *why = "alarm";
         return Lamp_Alarm;
     }
-    if(st & (STATE_CYCLE | STATE_JOG | STATE_HOMING))
+    if((st & (STATE_CYCLE | STATE_JOG | STATE_HOMING)) ||
+       (st == STATE_HOLD && sys.holding_state == Hold_Pending))
         return laser_ok ? Lamp_Armed : Lamp_Run;
     if(st & STATE_SAFETY_DOOR) {
         if(gfsw_cancel_pending())
