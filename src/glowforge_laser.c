@@ -25,7 +25,7 @@
        ceiling, for one - glowforge_cooling.c owns the verdicts),
     2. forces the run fan profile on (so the cut airflow covers every
        fire window) and unlocks the kernel laser latch,
-    3. lights the button white and BLOCKS the gcode stream - pumping
+    3. says press (the button breathes green) and BLOCKS the gcode stream - pumping
        real-time traffic like the homing session does - until the
        operator presses the physical button (EV_SW bit 2 on the input
        device), a soft reset or grblHAL's stop aborts, the lid or the
@@ -339,183 +339,29 @@ static double wall_s (void)
     return (double)ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-/* The button says what the machine wants of the operator:
- *   dark             nothing: the machine is idle
- *   solid white      nothing: the machine is working
- *   breathing white  a press, which starts or resumes the job
- *   solid amber      nothing: the job waits on the machine and goes on by itself
- *   blinking amber   something away from the button (the lid, the sender)
- *   solid red        an alarm, cleared from the sender
- * A write stops any pulse first: the LED trigger keeps a pulse going under a
- * new target. The cooling engine's red flash (firing blocked) stands over all
- * of these: the lamp that follows the machine's state is not written over it
- * (lamp_follow), and it puts itself back within a second of any other write
- * here. */
-typedef enum { Lamp_Off = 0, Lamp_Press, Lamp_Run, Lamp_Wait, Lamp_Act, Lamp_Alarm } lamp_t;
-static int lamp_now = -1;               /* what this process last wrote */
-
-/* What each lamp writes: the targets of the red, the green and the blue
- * LED, the pulse (ms on and ms off; 0 = none), the trigger's speed, and the
- * lamp's name in the published state. A pulsing LED swings between dark and
- * its own target, so a color keeps through its pulse; an LED with no target
- * gets no pulse. The amber is forgectrl's (led.c), solid or blinking. */
-#define LAMP_WHITE { 200, 255, 255 }
-#define LAMP_AMBER { 255, 110, 0 }
-static const struct lamp_look {
-    int rgb[3];
-    int pulse_ms;
-    int speed;
-    const char *name;
-} lamp_look[] = {
-    [Lamp_Off]   = { { 0, 0, 0 },      0,  64, "off" },
-    [Lamp_Press] = { LAMP_WHITE,    1800,  12, "press" },
-    [Lamp_Run]   = { LAMP_WHITE,       0,  64, "run" },
-    [Lamp_Wait]  = { LAMP_AMBER,       0,  64, "wait" },
-    [Lamp_Act]   = { LAMP_AMBER,     350, 160, "act" },
-    [Lamp_Alarm] = { { 255, 0, 0 },    0,  64, "alarm" },
+/* What the job is doing, in the published state's word for it (the
+ * indication's lamp). forgectrl writes the button's light from that word;
+ * nothing here touches the LED.
+ *   off     nothing: idle, the laser not armed
+ *   run     the machine moves, the laser not armed
+ *   press   not armed: a press arms the laser and starts or continues the job
+ *   armed   armed, from the press to the window's close
+ *   resume  armed and held: a press starts motion
+ *   wait    the job waits on the machine and goes on by itself
+ *   act     the job is held for something away from the button (the lid, the sender)
+ *   alarm   an alarm, cleared from the sender */
+typedef enum {
+    Lamp_Off = 0, Lamp_Press, Lamp_Run, Lamp_Wait, Lamp_Act, Lamp_Alarm, Lamp_Resume, Lamp_Armed
+} lamp_t;
+static const char *const lamp_name[] = {
+    [Lamp_Off] = "off", [Lamp_Press] = "press", [Lamp_Run] = "run", [Lamp_Wait] = "wait",
+    [Lamp_Act] = "act", [Lamp_Alarm] = "alarm", [Lamp_Resume] = "resume", [Lamp_Armed] = "armed",
 };
-
-/* How often the lamp is checked against what it should show (lamp_keep). */
-#ifndef LAMP_KEEP_S
-#define LAMP_KEEP_S 1.0
-#endif
-
-/* The LED class; a host test moves it (the test hook GF_LED_ROOT, as
- * forgectrl's), which a machine run ignores. */
-static const char *led_root (void)
-{
-    const char *r = gfio_test_hook("GF_LED_ROOT");
-    return r && *r ? r : "/sys/class/leds";
-}
-
-static void lamp_wr (uint32_t led, const char *attr, uint32_t val)
-{
-    char path[160], v[16];
-    snprintf(v, sizeof(v), "%u", val);
-    snprintf(path, sizeof(path), "%s/button_led_%u/%s", led_root(), led, attr);
-    int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);    /* sysfs ignores the truncation */
-    if(fd >= 0) {
-        if(write(fd, v, strlen(v)) < 0) { /* LED only; ignore */ }
-        close(fd);
-    }
-}
+static int lamp_now = -1;               /* the lamp last said */
 
 static void button_lamp (lamp_t lamp)
 {
-    if((int)lamp == lamp_now)
-        return;
     lamp_now = (int)lamp;
-    const struct lamp_look *look = &lamp_look[lamp];
-    for(uint32_t led = 1; led <= 3; led++) {
-        uint32_t target = (uint32_t)look->rgb[led - 1];
-        lamp_wr(led, "pulse_on", 0);
-        lamp_wr(led, "pulse_off", 0);
-        lamp_wr(led, "speed", (uint32_t)look->speed);
-        lamp_wr(led, "target", target);
-        if(look->pulse_ms && target) {
-            lamp_wr(led, "pulse_on", (uint32_t)look->pulse_ms);
-            lamp_wr(led, "pulse_off", (uint32_t)look->pulse_ms);
-        }
-    }
-}
-
-/* One LED attribute, or -1. */
-static int lamp_rd (uint32_t led, const char *attr)
-{
-    char path[160], v[16];
-    snprintf(path, sizeof(path), "%s/button_led_%u/%s", led_root(), led, attr);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if(fd < 0)
-        return -1;
-    ssize_t n = read(fd, v, sizeof(v) - 1);
-    close(fd);
-    if(n <= 0)
-        return -1;
-    v[n] = '\0';
-    return atoi(v);
-}
-
-/* The three LEDs as they read: each one's pulse and target. False when an
- * attribute cannot be read, which leaves nothing to judge. */
-static bool lamp_read (int p[3], int t[3])
-{
-    for(uint32_t i = 0; i < 3; i++) {
-        p[i] = lamp_rd(i + 1, "pulse_on");
-        t[i] = lamp_rd(i + 1, "target");
-        if(p[i] < 0 || t[i] < 0)
-            return false;
-    }
-    return true;
-}
-
-/* The engine's red flash: red pulsing, green and blue dark. */
-static bool lamp_red (const int p[3], const int t[3])
-{
-    return p[0] > 0 && p[1] <= 0 && p[2] <= 0 && t[1] <= 0 && t[2] <= 0;
-}
-
-/* The engine's smoke-clear light: solid sky blue (red 0, green 128, blue
- * 255), nothing pulsing. */
-static bool lamp_smoke (const int p[3], const int t[3])
-{
-    return p[0] == 0 && p[1] == 0 && p[2] == 0 && t[0] == 0 && t[1] == 128 && t[2] == 255;
-}
-
-/* The LEDs read as this lamp: each LED the lamp pulses is pulsing, and each
- * other LED has no pulse and the lamp's target. */
-static bool lamp_stands (lamp_t lamp, const int p[3], const int t[3])
-{
-    const struct lamp_look *look = &lamp_look[lamp];
-    for(int i = 0; i < 3; i++) {
-        if(look->pulse_ms && look->rgb[i]) {
-            if(p[i] <= 0)
-                return false;
-        } else if(p[i] != 0 || t[i] != look->rgb[i])
-            return false;
-    }
-    return true;
-}
-
-/* The lamp put back when something else wrote over it: the engine's red
- * flash, once it ends, leaves the button dark, and a press wait under it
- * must not look like no wait at all. Checked once a second; never written
- * over the red flash itself, which is the engine's to end. A dark lamp
- * leaves the engine's smoke-clear light standing too: the controller has
- * no light of its own to put back there. */
-static void lamp_keep (void)
-{
-    static double next_at;
-    double now = wall_s();
-    if(lamp_now < 0 || now < next_at)
-        return;
-    next_at = now + LAMP_KEEP_S;
-    int p[3], t[3];
-    if(!lamp_read(p, t))
-        return;                         /* unreadable: nothing to judge */
-    if(lamp_red(p, t))
-        return;                         /* the red flash stands */
-    if(lamp_now == Lamp_Off && lamp_smoke(p, t))
-        return;                         /* the smoke clear's light, under a dark lamp */
-    if(!lamp_stands((lamp_t)lamp_now, p, t)) {
-        lamp_t want = (lamp_t)lamp_now;
-        lamp_now = -1;
-        button_lamp(want);
-    }
-}
-
-/* The lamp for the machine's state, written when the state changes it.
- * Under the engine's red flash the change is recorded and not written: the
- * red is the engine's to end, and lamp_keep writes the lamp once it has. */
-static void lamp_follow (lamp_t lamp)
-{
-    int p[3], t[3];
-
-    if((int)lamp == lamp_now)
-        return;
-    if(lamp_read(p, t) && lamp_red(p, t))
-        lamp_now = (int)lamp;
-    else
-        button_lamp(lamp);
 }
 
 /* Why a held job is held, when the code that held it said so
@@ -534,13 +380,14 @@ void gflaser_held_because (const char *why)
 }
 
 /* The lamp for the machine's state, and why (the published state's words).
- * A held job breathes white when a press resumes it, through the resume
- * gate: at once inside the armed window, by a new arm past it. It shows
- * amber when a press does not: solid while the cooling verdict holds it
- * (the hold ends by itself), blinking while what it waits for is somewhere
+ * Inside the armed window the lamp is armed, moving or not, and a held job
+ * a press resumes is resume. Outside it a move is run, and a held job a
+ * press resumes, by a new arm through the resume gate, is press. A held
+ * job a press does not resume is wait while the cooling verdict holds it
+ * (the hold ends by itself) and act while what it waits for is somewhere
  * else. A release of the motors holds its own alarm by the operator's
- * choice, and a reserved button belongs to whoever reserved it: both
- * leave the button dark. */
+ * choice, and a reserved button belongs to whoever reserved it: both are
+ * off. */
 static lamp_t lamp_for (sys_state_t st, const char **why)
 {
     if(held_why) {
@@ -557,7 +404,7 @@ static lamp_t lamp_for (sys_state_t st, const char **why)
         return Lamp_Alarm;
     }
     if(st & (STATE_CYCLE | STATE_JOG | STATE_HOMING))
-        return Lamp_Run;
+        return laser_ok ? Lamp_Armed : Lamp_Run;
     if(st & STATE_SAFETY_DOOR) {
         if(gfsw_cancel_pending())
             return Lamp_Run;            /* the lid policy cancels the job: the machine is at work */
@@ -591,9 +438,9 @@ static lamp_t lamp_for (sys_state_t st, const char **why)
             return Lamp_Act;
         }
         *why = "pause";
-        return Lamp_Press;
+        return laser_ok ? Lamp_Resume : Lamp_Press;
     }
-    return Lamp_Off;
+    return laser_ok ? Lamp_Armed : Lamp_Off;
 }
 
 /* Why, with the lamp the machine's state chose (lamp_for). */
@@ -601,7 +448,7 @@ static const char *lamp_why = "";
 
 void gflaser_indication (const char **lamp, const char **why)
 {
-    *lamp = lamp_now < 0 ? "off" : lamp_look[lamp_now].name;
+    *lamp = lamp_now < 0 ? "off" : lamp_name[lamp_now];
     if(atomic_load(&arming))
         *why = lamp_now != Lamp_Press ? "" : rearm_pending ? "pause" : "arm";
     else
@@ -1513,7 +1360,7 @@ static bool arm_wait (unsigned sender_gen)
                     break;
             }
         }
-        button_lamp(Lamp_Off);
+        button_lamp(pressed ? Lamp_Armed : Lamp_Off);  /* the press is taken */
 
         if(aborted) {
             latch_lock(true);
@@ -1567,7 +1414,8 @@ static void rearm_end (bool armed)
     rearm_pressed = false;
     arming = false;
     atomic_store(&rearm_hold, false);
-    button_lamp(Lamp_Off);
+    if(armed)
+        button_lamp(Lamp_Armed);
     if(!armed) {
         latch_lock(true);
         gfcool_laser_armed(false);
@@ -1595,7 +1443,7 @@ static void rearm_press_taken (void)
     rearm_pressed = true;
     rearm_ack_budget = ack_budget_s();
     rearm_ack_deadline = wall_s() + rearm_ack_budget;
-    button_lamp(Lamp_Off);              /* the press is taken */
+    button_lamp(Lamp_Armed);            /* the press is taken */
 }
 
 /* The re-arm's completion, tried on every poll once the consent is in:
@@ -2200,15 +2048,13 @@ static void window_poll (void)
     rearm_poll();
 
     /* The lamp follows the machine's state. The arm and the re-arm have the
-     * button to themselves while they wait, and through the poll their wait
+     * lamp to themselves while they wait, and through the poll their wait
      * ends on: the cycle start that poll asked for has not reached the
-     * state yet. Either way the lamp is put back if something wrote over
-     * it. */
-    lamp_keep();
+     * state yet. */
     if(waited || atomic_load(&arming))
         lamp_why = "";
     else
-        lamp_follow(lamp_for(state_get(), &lamp_why));
+        button_lamp(lamp_for(state_get(), &lamp_why));
 
     if(!laser_ok)
         return;
@@ -2525,18 +2371,8 @@ void gflaser_init (void)
     const char *dev = getenv("GFSINK");
     hw_active = dev != NULL && *dev != '\0';
 
-    /* A fresh controller establishes the button lamp off: it starts
-     * disarmed, so the lamp reflects that. A controller ended mid-arm
-     * (a fail-tier stop, a kill) never ran its disarm, which is what
-     * clears the arming lamp, and the pulse device is the broker's, so
-     * nothing closed it on the way out - without this the ring would
-     * glow "press to arm" on the disarmed machine the supervisor just
-     * respawned. The same reasoning as clearing a dead session's stream
-     * flag when this one takes the device. Under the cooling engine's
-     * red flash (a fail-tier stop restarts the controller with it up) the
-     * dark lamp is recorded and not written: the red is the engine's to
-     * end, and lamp_keep writes the lamp once it has. */
-    lamp_follow(Lamp_Off);
+    /* A fresh controller starts disarmed, and its lamp says so. */
+    button_lamp(Lamp_Off);
 
     on_program_completed = grbl.on_program_completed;
     grbl.on_program_completed = onProgramCompleted;

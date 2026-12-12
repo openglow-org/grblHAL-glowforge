@@ -104,6 +104,6 @@ bool gflaser_resume_press (void);
 void gflaser_held_because (const char *why);
 
 // What the button's lamp says and why, as the published state carries it.
-// lamp: off, press, run, wait, act, alarm. why: empty, arm, pause, cooling,
+// lamp: off, press, run, wait, act, alarm, resume, armed. why: empty, arm, pause, cooling,
 // service, sender, mcode, lid, alarm.
 void gflaser_indication (const char **lamp, const char **why);

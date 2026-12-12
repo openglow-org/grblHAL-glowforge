@@ -126,8 +126,8 @@ static const char *const ENV_OVERRIDES[] = {
  * names the ones that are set there, and none with GFSINK set.
  * serial_test holds this list to the sources too. */
 static const char *const TEST_HOOKS[] = {
-    "GF_LED_ROOT", "GF_STATE_DIR", "GF_SWITCH_DEV", "GF_SWITCH_FILE", "GF_VERDICT_FILE",
-    "GFHOME_CONF", "GFSINK_DEPTH_MS", "GFSINK_DUMP", "GFSINK_LATCH_LOG", "GFSINK_LEAD_MS",
+    "GF_STATE_DIR", "GF_SWITCH_DEV", "GF_SWITCH_FILE", "GF_VERDICT_FILE", "GFHOME_CONF",
+    "GFSINK_DEPTH_MS", "GFSINK_DUMP", "GFSINK_LATCH_LOG", "GFSINK_LEAD_MS",
     "GFSINK_PROTO_STALL_MS", "GFSINK_RATE",
 };
 
