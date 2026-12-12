@@ -1514,6 +1514,21 @@ static bool resume_gate (bool by_press)
      * ask for a press for a job that is gone. */
     if(gfsw_cancel_pending())
         return true;                    /* dropped: the cancel takes the job */
+    /* Under the blinking amber the job waits for something that is not the
+     * button (a sender to connect, the sender's answer to a failed M-code,
+     * the cooling service): a press there resumes nothing and ends
+     * nothing, and the job stays held as it is. The sender's ~ is judged
+     * below, as at any hold. */
+    if(by_press) {
+        const char *why;
+        if(lamp_for(st, &why) == Lamp_Act) {
+            report_message(!strcmp(why, "service")
+                               ? "button pressed - the job stays held: the cooling service is not answering"
+                               : "button pressed - the job stays held: resume or stop it from the sender",
+                           Message_Info);
+            return true;                /* refused, the job held */
+        }
+    }
     /* A held job whose window is open resumes with no new press, so a press
      * made for a prompt on the control panel must not resume it, and
      * neither does a ~ or a press while the cooling verdict blocks fire (a

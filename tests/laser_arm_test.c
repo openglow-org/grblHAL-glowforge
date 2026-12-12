@@ -1889,6 +1889,33 @@ int main(void)
               "a raise under a standing alarm 3 is published at once, as alarm3_raised");
         CHECK(strstr(body, "\"indication\":{\"lamp\":\"alarm\",\"why\":\"alarm\"},") != NULL,
               "the published state carries the lamp and its reason");
+        /* The reason alone changes (a job parked with the lid open and no
+           sender: the lid closes, and it reads act for the sender where it
+           read act for the lid): published at once, ahead of the
+           heartbeat. */
+        sender_connected_val = false;
+        cur_state = STATE_SAFETY_DOOR;
+        sys.parking_state = Parking_DoorAjar;
+        gflaser_poll();
+        gfstatus_poll();
+        f = fopen(path, "r");
+        n = f ? fread(body, 1, sizeof(body) - 1, f) : 0;
+        if (f)
+            fclose(f);
+        body[n] = '\0';
+        bool lid = strstr(body, "\"indication\":{\"lamp\":\"act\",\"why\":\"lid\"},") != NULL;
+        sys.parking_state = Parking_DoorClosed;
+        gflaser_poll();
+        gfstatus_poll();
+        f = fopen(path, "r");
+        n = f ? fread(body, 1, sizeof(body) - 1, f) : 0;
+        if (f)
+            fclose(f);
+        body[n] = '\0';
+        CHECK(lid && strstr(body, "\"indication\":{\"lamp\":\"act\",\"why\":\"sender\"},") != NULL,
+              "a change of the reason under the same lamp is published at once");
+        sender_connected_val = true;
+        cur_state = STATE_IDLE;
         active = false;
         unlink(path);
         rmdir(dir);
@@ -3029,6 +3056,53 @@ int main(void)
     cur_state = STATE_HOLD;
     gflaser_poll();
     CHECK(says("press", "pause"), "a reason whose hold never came is dropped");
+
+    /* The button under the blinking amber resumes nothing: the job held at
+       an M-code inside the grace (the window open), and the job whose
+       sender went (the window closed). The sender's ~ resumes the first as
+       at any hold, and with a sender back the press re-arms the second. */
+    reset_state();
+    script(true, true, 2);
+    CHECK(gflaser_arm() && laser_ok, "a job armed, its window open");
+    gflaser_held_because("mcode");
+    cur_state = STATE_HOLD;
+    gflaser_poll();
+    cycle_starts = 0;
+    CHECK(says("act", "mcode") && gflaser_resume_press() && cycle_starts == 0 && !rearm_pending &&
+          said("button pressed - the job stays held: resume or stop it from the sender") == 1,
+          "a press under an M-code's blinking amber resumes nothing, and says so");
+    CHECK(!gflaser_resume_gate(), "the sender's ~ resumes that job, its window open");
+    cur_state = STATE_IDLE;             /* that hold over, its reason with it */
+    gflaser_poll();
+    reset_state();
+    script(true, true, 2);
+    switches(W_PRESSED, W_PRESSED, W_PRESSED, 1);
+    cur_state = STATE_HOLD;
+    gc_state.modal.spindle[0].state.on = On;
+    hw_active = true;
+    rd_button_latch = "0";
+    sender_connected_val = false;
+    gflaser_poll();
+    CHECK(says("act", "sender") && gflaser_resume_press() && !rearm_pending && !laser_ok && latch_locked_last &&
+          latch_writes == 0 && cycle_starts == 0,
+          "a press with no sender connected resumes nothing: no unlock, no re-arm");
+    sender_connected_val = true;
+    script(true, true, 2);
+    gflaser_poll();
+    CHECK(says("press", "pause") && gflaser_resume_press() && rearm_pending,
+          "a sender back, the job says press and the press starts its re-arm");
+    reset_state();
+    script(true, true, 2);
+    cur_state = STATE_HOLD;
+    gc_state.modal.spindle[0].state.on = On;
+    report_stale_val = true;
+    gflaser_poll();
+    CHECK(says("act", "service") && gflaser_resume_press() && alarms_raised == 0 && !rearm_pending &&
+          said("button pressed - the job stays held: the cooling service is not answering") == 1,
+          "a press while the cooling service is not answering ends nothing and resumes nothing");
+    report_stale_val = false;
+    gc_state.modal.spindle[0].state.on = Off;
+    hw_active = false;
 
     /* The door, and an alarm. */
     cur_state = STATE_SAFETY_DOOR;
