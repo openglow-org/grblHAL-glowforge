@@ -790,7 +790,13 @@ static void manual_home_to_origin (void)
  * becomes their envelope, which is exactly as true as the placement; the
  * sender is told so at every home. With no offset the stops are X0 Y0 and
  * nothing moves; with one the head jogs to the origin. Z is left as it
- * is: the lens carries its own reference from the start. */
+ * is: the lens carries its own reference from the start.
+ *
+ * With manual_home_release on (the default; "0" turns it off) a $H that
+ * finds the motors energized releases them instead (home_cmd), so the
+ * operator can push the head there, and the release's end runs this: the
+ * lid closed, the button pressed, or $ME (glowforge_release.c). A $H that
+ * finds them released runs it at once. */
 static status_code_t manual_home (sys_state_t entry_state)
 {
     (void)entry_state;
@@ -910,7 +916,25 @@ static status_code_t home_cmd (sys_state_t state, char *args)
         return Status_SystemGClock;
     }
 
+    if(provider->run == manual_home && !gfrelease_active()) {
+        char on[8] = "";
+        if(cfg_read("manual_home_release", on, sizeof(on)) != 0 || strcmp(on, "0") != 0)
+            return gfrelease_for_home();
+    }
+
     return provider->run(state);
+}
+
+bool gfhome_manual_mode (void)
+{
+    char mode[24] = "";
+
+    return cfg_read("homing_mode", mode, sizeof(mode)) == 0 && !strcmp(mode, "manual");
+}
+
+status_code_t gfhome_manual (void)
+{
+    return manual_home(state_get());
 }
 
 static const sys_command_t homing_command_list[] = {

@@ -68,6 +68,11 @@
   pause/resume toggle: a press while a job runs is a feed hold, a press
   while it is held is a cycle start. A hold has no further meaning.
 
+  While the X and Y motors are released (glowforge_release.c) the operator
+  at the machine ends the release as $ME does: a press of the button,
+  unless the button is reserved for a prompt, or the lid switches going
+  from open to closed (the interlock loop is no part of that edge).
+
   Bit 4 (hv_enable) is the readback of the board's HV_ENABLE output, not an
   input: it is low at idle and high only while a run feeds the charge-pump
   watchdog with the lid closed. It is telemetry (forgectrl shows it) and gates
@@ -112,6 +117,7 @@
 #include "glowforge_io.h"
 #include "glowforge_laser.h"
 #include "glowforge_cooling.h"
+#include "glowforge_release.h"
 #include "stepper_stream.h"
 
 #include "grbl/hal.h"
@@ -159,6 +165,7 @@ static control_signals_t state = {0};      /* raw reading of the switch device *
 static control_signals_t delivered = {0};  /* asserted signals the core has been told about */
 static uint8_t raw[SW_BYTES];              /* last raw word (button, reason strings) */
 static bool button_prev;                   /* button level at the previous poll */
+static bool lid_was_open;                  /* the lid switches at the previous read that succeeded */
 
 /* The cancel policy's state (see the file header). */
 static enum {
@@ -359,6 +366,7 @@ void gfsw_init (void)
         fflog(LOG_WARNING, "gfswitch: the switches cannot be read at startup - the lid reads open");
     }
     button_prev = gfsw_bit_set(raw, SW_BIT_BUTTON);
+    lid_was_open = poll_fails == 0 && !gfsw_bit_set(raw, SW_BIT_DOORS);
 
     if(state.safety_door_ajar && poll_fails == 0)
         fflog(LOG_WARNING, "gfswitch: lid open or interlock loop open at startup");
@@ -380,6 +388,14 @@ static void button_edge (sys_state_t st)
 {
     if(gflaser_arming())
         return;                     /* that press is the arm's consent */
+
+    if(gfrelease_active()) {
+        /* The motors are released: the press ends the release, as $ME
+         * does. A reserved button belongs to whoever reserved it. */
+        if(!gfcool_button_reserved())
+            gfrelease_reenable("button pressed");
+        return;
+    }
 
     if(st == STATE_CYCLE) {
         gfcool_operator_hold();     /* the operator's pause: a cooling hold asked in this pass is theirs */
@@ -610,6 +626,13 @@ void gfsw_poll (void)
                   lid_open ? "lid" : "interlock loop");
             gflaser_disarm();
         }
+
+        /* The lid closed over released motors ends the release, as $ME
+         * does: the lid switches alone, on their edge from open, in a
+         * read that succeeded. */
+        if(lid_was_open && !lid_open && gfrelease_active())
+            gfrelease_reenable("lid closed");
+        lid_was_open = lid_open;
     }
 
     /* What the core should currently see as asserted, given its state

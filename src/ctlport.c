@@ -29,7 +29,10 @@
     release          ok | error:<n> | busy:<why>     $MD (glowforge_release.c)
     energize         ok | error:<n> | busy:<why>     $ME
     home             ok | error:<n> | busy:<why>     $H, only while homing_mode = manual:
-                                                     it moves nothing, or only the jog to
+                                                     it releases the motors for the home, or
+                                                     with them released (or with
+                                                     manual_home_release off) declares home:
+                                                     that moves nothing, or only the jog to
                                                      the origin a manual home offset asks
                                                      for, and answers once the head has
                                                      stopped. Every other $H is a session

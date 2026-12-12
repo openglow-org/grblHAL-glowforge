@@ -130,6 +130,13 @@ static int gate_presses;                /* gflaser_resume_press(): a resume aske
 bool gflaser_resume_press (void) { gate_presses++; arming_val = gate_takes && gate_rearms; return gate_takes; }
 static int operator_holds;              /* gfcool_operator_hold(): the operator's pause */
 void gfcool_operator_hold (void) { operator_holds++; }
+static bool reserved_val;               /* gfcool_button_reserved(): the button is a prompt's */
+bool gfcool_button_reserved (void) { return reserved_val; }
+static bool released_val;               /* gfrelease_active(): the motors are released */
+bool gfrelease_active (void) { return released_val; }
+static int reenables;                   /* gfrelease_reenable(): the operator at the machine ends the release */
+static const char *reenable_by = "";
+void gfrelease_reenable (const char *by) { reenables++; reenable_by = by; }
 int  gfio_conf_read (const char *k, char *v, size_t n) { (void)k; (void)v; (void)n; return -1; }
 void fflog (int prio, const char *fmt, ...) { if(prio == LOG_ERR) log_errs++; (void)fmt; }
 
@@ -236,6 +243,39 @@ int main (void)
     CHECK(gate_presses == 0 && cycle_starts == 0 && last_message[0] == '\0',
           "a press while the hold still decelerates asks for nothing and says nothing");
     sys.holding_state = Hold_Complete;
+
+    printf("released motors: the button and the lid closing end the release:\n");
+
+    /* Over released motors a press ends the release, unless the button is
+       reserved; so does the lid, on its switches' edge from open to
+       closed, the interlock loop no part of it. */
+    released_val = true;
+    cur_state = STATE_ALARM;
+    gate_presses = cycle_starts = feed_holds = 0;
+    button_edge(STATE_ALARM);
+    CHECK(reenables == 1 && !strcmp(reenable_by, "button pressed") && gate_presses + cycle_starts + feed_holds == 0,
+          "a press over released motors ends the release, and asks for nothing else");
+    reserved_val = true;
+    button_edge(STATE_ALARM);
+    CHECK(reenables == 1, "a press of a reserved button ends no release");
+    reserved_val = false;
+    write_word(path, 1u << SW_BIT_INTERLOCK);       /* the lid open, the loop open */
+    gfsw_poll();
+    CHECK(reenables == 1, "the lid opening ends no release");
+    write_word(path, (1u << SW_BIT_DOORS) | (1u << SW_BIT_INTERLOCK));     /* the lid closed, the loop open */
+    gfsw_poll();
+    CHECK(reenables == 2 && !strcmp(reenable_by, "lid closed"),
+          "the lid closed over released motors ends the release, the loop open or not");
+    write_word(path, 1u << SW_BIT_DOORS);           /* the loop closed */
+    gfsw_poll();
+    CHECK(reenables == 2, "the loop closing, and a lid that stays closed, end nothing");
+    released_val = false;
+    write_word(path, 0);
+    gfsw_poll();
+    write_word(path, 1u << SW_BIT_DOORS);
+    gfsw_poll();
+    CHECK(reenables == 2, "the lid closed over energized motors asks for nothing");
+    cur_state = STATE_IDLE;
 
     printf("a press in the door state resumes only with the lid closed again:\n");
 

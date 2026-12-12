@@ -14,11 +14,20 @@
     $ME   energize them again: the hold currents. The position stays
           invalid until a home.
 
+  The operator at the machine ends a release as $ME does: a press of the
+  button, or the lid going from open to closed.
+
+  A manual home can start with a release ($H under homing_mode = manual
+  with manual_home_release on, glowforge_homing.c): the same release, and
+  its end, by any of the three, energizes the motors and declares home
+  where the head stands. A controller that starts over a release takes it
+  over as $MD's.
+
   While the motors are released every motion is refused, from every
-  source, and nothing but the operator's own $ME or a manual $H energizes
-  them: the lid is open and hands are on the gantry, and a stray jog from a
-  sender, a pendant, or a bounced button must not snap the rotors to a
-  detent under them. The lock is the core's own: the machine sits in the
+  source, and nothing but the operator's own act energizes them ($ME, the
+  button, the lid closed, or a manual $H): the lid is open and hands are on
+  the gantry, and a stray jog from a sender or a pendant must not snap the
+  rotors to a detent under them. The lock is the core's own: the machine sits in the
   alarm state, where the core refuses every g-code line and every jog with
   an error, whoever sent it. What this module adds is that the lock cannot
   be picked: $X is refused while released, a soft reset leaves the alarm
@@ -64,6 +73,8 @@
 #define KERNEL_IDLE_WAIT_MS 3000
 
 static bool released = false;
+static bool for_home = false;           /* the release is a manual home's: its end declares home */
+static bool reenable = false;           /* the operator at the machine asked for the $ME */
 static bool alarm_before = false;       /* the machine was already in alarm at the release */
 static uint32_t last_report;
 static bool reported = false;
@@ -126,15 +137,16 @@ void gfrelease_report (void)
     if(!reported || now - last_report >= REPORT_EVERY_MS) {
         reported = true;
         last_report = now;
-        report_message("Motors released: nothing moves until $ME, or $H with homing_mode = manual",
+        report_message(for_home ? "Motors released for the home: push the head to the gantry stops, then "
+                                  "close the lid or press the button"
+                                : "Motors released: nothing moves until the lid is closed, the button "
+                                  "pressed, or $ME",
                        Message_Warning);
     }
 }
 
-static status_code_t release_cmd (sys_state_t state, char *args)
+static status_code_t release (sys_state_t state, bool home)
 {
-    (void)args;
-
     if(released)
         return Status_OK;
     if(!(state == STATE_IDLE || state == STATE_ALARM))
@@ -158,17 +170,33 @@ static status_code_t release_cmd (sys_state_t state, char *args)
     }
 
     released = true;
+    for_home = home;
+    reenable = false;
     marker_set(true);
     reported = false;
     alarm_before = state == STATE_ALARM;
     gfhome_invalidate_xy();
     if(!alarm_before)
         system_raise_alarm(Alarm_HomingRequired);
-    report_message("Motors released: X and Y are free and their position is no longer known",
+    report_message(home ? "Motors released for the home: push the head to the gantry stops, then "
+                          "close the lid or press the button"
+                        : "Motors released: X and Y are free and their position is no longer known",
                    Message_Warning);
-    fflog(LOG_NOTICE, "release: X and Y released");
+    fflog(LOG_NOTICE, "release: X and Y released%s", home ? " for a manual home" : "");
 
     return Status_OK;
+}
+
+static status_code_t release_cmd (sys_state_t state, char *args)
+{
+    (void)args;
+
+    return release(state, false);
+}
+
+status_code_t gfrelease_for_home (void)
+{
+    return release(state_get(), true);
 }
 
 status_code_t gfrelease_energize (void)
@@ -180,6 +208,8 @@ status_code_t gfrelease_energize (void)
     gfio_currents_hold();
 
     released = false;
+    for_home = false;
+    reenable = false;
     marker_set(false);
     fflog(LOG_NOTICE, "release: X and Y energized");
 
@@ -193,6 +223,11 @@ static status_code_t energize_cmd (sys_state_t state, char *args)
 
     if(!released)
         return Status_OK;
+
+    /* A manual home's release ends in the home: it energizes, declares
+     * the head where it stands, and leaves the alarm state as a home does. */
+    if(for_home && gfhome_manual_mode())
+        return gfhome_manual();
 
     status_code_t status = gfrelease_energize();
     if(status != Status_OK)
@@ -222,10 +257,25 @@ static status_code_t unlock_guard (sys_state_t state, char *args)
     return Status_SystemGClock;
 }
 
+void gfrelease_reenable (const char *by)
+{
+    if(released && !reenable) {
+        reenable = true;
+        fflog(LOG_NOTICE, "release: %s - X and Y are to be energized", by);
+    }
+}
+
 void gfrelease_poll (void)
 {
     if(released && state_get() == STATE_IDLE)
         system_raise_alarm(Alarm_HomingRequired);
+
+    /* The button's or the lid's $ME runs as a line of the protocol loop's,
+     * as the sender's own does: a manual home's jog to the origin pumps
+     * the protocol, which this hook is called from. A loop that cannot
+     * take the line now is asked again at the next pass. */
+    if(released && reenable && grbl.enqueue_gcode("$ME"))
+        reenable = false;
 }
 
 /* A refused line gets the core's error; say why, once in a while. */

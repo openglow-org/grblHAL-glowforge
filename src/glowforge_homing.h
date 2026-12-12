@@ -12,6 +12,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "grbl/errors.h"
+
 // Z is the focal point's height above the tray, or above the floor of the
 // cut area with the tray out (glowforge_tray.c). After a home the lens
 // sits on the hall's rising edge, whose focal height above the tray the
@@ -157,6 +159,13 @@ void gfhome_startup_reference (void);
 // the homing_mode key in /data/forgefirm/forgefirm.conf, GFHOME_CONF overrides
 // the path). Called from driver_init().
 void gfhome_init (void);
+
+// homing_mode names the manual provider.
+bool gfhome_manual_mode (void);
+
+// The manual home, as $H runs it with the motors released: energize,
+// declare the head where it stands, jog to the origin an offset asks for.
+status_code_t gfhome_manual (void);
 
 // Drop the /run position anchor: the homed reference is no longer
 // trustworthy (stream fault, position lost). Homing success rewrites it.

@@ -22,8 +22,19 @@ void gfrelease_adopt (void);
 // Register $MD, $ME and the $X guard. Called from driver_init().
 void gfrelease_init (void);
 
-// Keeps the released machine locked. Called from the realtime hook.
+// Keeps the released machine locked, and runs the $ME an operator asked
+// for at the machine. Called from the realtime hook.
 void gfrelease_poll (void);
+
+// Release X and Y for a manual home ($H with manual_home_release on):
+// the release $MD makes, whose end ($ME, the lid closed, the button)
+// energizes and declares home.
+status_code_t gfrelease_for_home (void);
+
+// The operator at the machine ends the release: the button pressed, or
+// the lid closed (by names the one for the log). The $ME runs from the
+// protocol loop at its next pass. Called from the realtime hook.
+void gfrelease_reenable (const char *by);
 
 // True while X and Y are released: nothing may move.
 bool gfrelease_active (void);
