@@ -439,29 +439,41 @@ static sys_commands_t motion_setting_commands = {
  * is left to the core's check, which refuses a jog that does not bring
  * it back inside on that axis (error:15, no motion), a lens jog included.
  * Z keeps the core's check, so a lens jog past its range is refused
- * (error:15): one there is more likely a mistake than an intent. A
- * program move past the bed still raises ALARM:2. The jog line runs as
- * the core runs it (system.c jog), flagged so the check knows it is a
- * jog's; the core plans a jog from the parser's position
+ * (error:15): one there is more likely a mistake than an intent. The jog
+ * line runs as the core runs it (system.c jog), flagged so the check
+ * knows it is a jog's; the core plans a jog from the parser's position
  * (gc_state.position, machine coordinates), so that is where the head
- * stands. */
+ * stands.
+ *
+ * Every X and Y target, a program move's included, is judged against
+ * the bed on the step grid as well: one that lies past an edge and
+ * rounds to the edge's own step asks for no step past the bed, so it is
+ * the edge. A sender's relative moves, each rounded to its printed
+ * digits, sum to such a target when a job starts at an edge. A program
+ * move whose target rounds to a step past the edge raises ALARM:2. */
 static travel_limits_ptr check_travel_chain;
 static bool jog_line_runs;
 
-static bool jog_travel_limits (float *target, axes_signals_t axes, bool is_cartesian,
+static bool bed_travel_limits (float *target, axes_signals_t axes, bool is_cartesian,
                                work_envelope_t *envelope)
 {
-    if(jog_line_runs && is_cartesian) {
+    if(is_cartesian) {
         for(uint_fast8_t idx = X_AXIS; idx <= Y_AXIS; idx++) {
             float at = gc_state.position[idx], spm = settings.axis[idx].steps_per_mm;
-            if((axes.mask & sys.homed.mask & bit(idx)) &&
-               lroundf(at * spm) >= lroundf(envelope->min.values[idx] * spm) &&
-               lroundf(at * spm) <= lroundf(envelope->max.values[idx] * spm)) {
-                if(target[idx] > envelope->max.values[idx])
-                    target[idx] = envelope->max.values[idx];
-                else if(target[idx] < envelope->min.values[idx])
-                    target[idx] = envelope->min.values[idx];
+            float lo = envelope->min.values[idx], hi = envelope->max.values[idx];
+            if(!(axes.mask & sys.homed.mask & bit(idx)))
+                continue;
+            if(jog_line_runs && lroundf(at * spm) >= lroundf(lo * spm) &&
+                                lroundf(at * spm) <= lroundf(hi * spm)) {
+                if(target[idx] > hi)
+                    target[idx] = hi;
+                else if(target[idx] < lo)
+                    target[idx] = lo;
             }
+            if(target[idx] > hi && lroundf(target[idx] * spm) == lroundf(hi * spm))
+                target[idx] = hi;
+            else if(target[idx] < lo && lroundf(target[idx] * spm) == lroundf(lo * spm))
+                target[idx] = lo;
         }
     }
 
@@ -631,9 +643,9 @@ static void onParserInit (parser_state_t *gc_state)
         macro_execute_chain = grbl.on_macro_execute;
         grbl.on_macro_execute = macro_execute;
     }
-    if(grbl.check_travel_limits != jog_travel_limits && grbl.check_travel_limits != NULL) {
+    if(grbl.check_travel_limits != bed_travel_limits && grbl.check_travel_limits != NULL) {
         check_travel_chain = grbl.check_travel_limits;
-        grbl.check_travel_limits = jog_travel_limits;
+        grbl.check_travel_limits = bed_travel_limits;
     }
 
     if(parser_init_chain)
