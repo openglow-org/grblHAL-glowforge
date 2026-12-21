@@ -42,9 +42,10 @@ int gfmcode_set_table (const char *list);
 
 // The answer to the M-code the job waits at: seq is the one state names,
 // ok says whether it did its work, text is its words (printable, no
-// brackets, at most GFMCODE_TEXT_MAX). 0, or -1 when no M-code waits under
-// that seq or the text has no such form.
-int gfmcode_answer (unsigned seq, bool ok, const char *text);
+// brackets, at most GFMCODE_TEXT_MAX). move, with ok, asks for the lens at
+// machine Z z (mm) before the job goes on. 0, or -1 when no M-code waits
+// under that seq or the answer has no such form.
+int gfmcode_answer (unsigned seq, bool ok, bool move, float z, const char *text);
 
 // True while a job waits at an M-code: the port jogs nothing meanwhile.
 bool gfmcode_waiting (void);

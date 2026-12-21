@@ -79,7 +79,7 @@
                                                      restart, whatever happens to the port's
                                                      client: the daemon keeps it or ends it
     sender in        ok
-    mcode_result <seq> ok|fail [<words>]
+    mcode_result <seq> ok|fail|move <z> [<words>]
                      ok | error:stale | error:invalid
                                                      the answer to the M-code state names
 
@@ -317,30 +317,44 @@ static void op_state (void)
     reply(buf);
 }
 
-/* mcode_result <seq> ok|fail [<words>] */
+/* mcode_result <seq> ok|fail|move <z> [<words>] */
 static void op_mcode_result (const char *args)
 {
     char *end;
     unsigned long seq = strtoul(args, &end, 10);
-    bool ok;
+    bool ok, move = false;
+    float z = 0.0f;
+    const char *text;
 
     if(end == args || *end != ' ' || seq == 0 || seq > 0xffffffffUL) {
         reply("error:invalid\n");
         return;
     }
     end++;
-    if(!strncmp(end, "ok", 2) && (end[2] == '\0' || end[2] == ' '))
+    if(!strncmp(end, "ok", 2) && (end[2] == '\0' || end[2] == ' ')) {
         ok = true;
-    else if(!strncmp(end, "fail", 4) && (end[4] == '\0' || end[4] == ' '))
+        text = end + 2;
+    } else if(!strncmp(end, "fail", 4) && (end[4] == '\0' || end[4] == ' ')) {
         ok = false;
-    else {
+        text = end + 4;
+    } else if(!strncmp(end, "move ", 5)) {
+        /* The work was done, and the lens goes to machine Z <z> before
+         * the job goes on. */
+        char *after;
+        z = strtof(end + 5, &after);
+        if(after == end + 5 || !isfinite(z) || (*after != '\0' && *after != ' ')) {
+            reply("error:invalid\n");
+            return;
+        }
+        ok = move = true;
+        text = after;
+    } else {
         reply("error:invalid\n");
         return;
     }
-    const char *text = end + (ok ? 2 : 4);
     if(*text == ' ')
         text++;
-    reply(gfmcode_answer((unsigned)seq, ok, text) == 0 ? "ok\n" : "error:stale\n");
+    reply(gfmcode_answer((unsigned)seq, ok, move, z, text) == 0 ? "ok\n" : "error:stale\n");
 }
 
 /* The sender has the machine: a byte of its own waiting, a line of its

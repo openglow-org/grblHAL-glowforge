@@ -89,7 +89,7 @@ int gfio_conf_read (const char *key, char *val, size_t len) { (void)key; (void)v
 bool gflaser_armed (void) { return false; }
 bool gflaser_arming (void) { return false; }
 int gfmcode_set_table (const char *list) { (void)list; return 0; }
-int gfmcode_answer (unsigned seq, bool ok, const char *text) { (void)seq; (void)ok; (void)text; return 0; }
+int gfmcode_answer (unsigned seq, bool ok, bool move, float z, const char *text) { (void)move; (void)z; (void)seq; (void)ok; (void)text; return 0; }
 bool gfmcode_waiting (void) { return false; }
 void gfmcode_state_json (char *buf, size_t len) { snprintf(buf, len, "null"); }
 bool gfrelease_active (void) { return false; }

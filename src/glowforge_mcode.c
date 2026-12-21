@@ -27,7 +27,18 @@
   that says the work was done lets the job go on. One that says it was not,
   or no answer in time, holds the job with a [MSG:] saying why: the operator
   resumes it (and the job goes on without what the M-code was for) or stops
-  it. Nothing here writes the laser or moves the head.
+  it. Nothing here writes the laser.
+
+  An answer may carry one lens move: the machine Z the lens goes to before
+  the job goes on (a package that measured the material's height). It is a
+  rapid of the job's own, planned with the laser off; it is not made inside
+  the laser's armed window or to a Z outside the lens's range, and a move
+  that is refused holds the job. The M-code waits until the move's steps are
+  in the stream, a moment before the lens stops: the port jogs nothing
+  meanwhile. A package's M-code stands on a line with
+  no axis word, no I, J or K, and no G28 or G30, so nothing on its line
+  moves the head after it. X and Y are
+  never moved.
 
   Copyright 2026 514 LLC d/b/a OpenGlow
   Written by Scott Wiederhold
@@ -40,6 +51,8 @@
 
 #include "grbl/hal.h"
 #include "grbl/gcode.h"
+#include "grbl/motion_control.h"
+#include "grbl/planner.h"
 #include "grbl/protocol.h"
 #include "grbl/report.h"
 #include "grbl/state_machine.h"
@@ -64,6 +77,8 @@ static struct {
     int code;
     bool has_p, has_q, has_r;
     float p, q, r;
+    bool move;                  /* the answer asks for the lens at z */
+    float z;
     char text[GFMCODE_TEXT_MAX + 1];
 } wait;
 static unsigned seq_next = 1;
@@ -125,7 +140,7 @@ int gfmcode_set_table (const char *list)
     return 0;
 }
 
-int gfmcode_answer (unsigned seq, bool ok, const char *text)
+int gfmcode_answer (unsigned seq, bool ok, bool move, float z, const char *text)
 {
     if(!wait.active || wait.answered || seq != wait.seq)
         return -1;
@@ -138,6 +153,8 @@ int gfmcode_answer (unsigned seq, bool ok, const char *text)
     memcpy(wait.text, text ? text : "", len);
     wait.text[len] = '\0';
     wait.ok = ok;
+    wait.move = move;
+    wait.z = z;
     wait.answered = true;
     return 0;
 }
@@ -183,14 +200,54 @@ static status_code_t mcodeValidate (parser_block_t *gc_block)
 {
     if(!ours((int)gc_block->user_mcode))
         return chained.validate ? chained.validate(gc_block) : Status_Unhandled;
-    /* P, Q and R are the M-code's own words; any other stays the block's,
-     * as for any M-code, and one the block cannot use is the core's error. */
+    /* P, Q and R are the M-code's own words; any other but an axis word
+     * stays the block's, as for any M-code, and one the block cannot use
+     * is the core's error. */
     if((gc_block->words.p && !isfinite(gc_block->values.p)) || (gc_block->words.q && !isfinite(gc_block->values.q)) ||
        (gc_block->words.r && !isfinite(gc_block->values.r)))
         return Status_BadNumberFormat;
+    /* Nothing on its line moves the head: an axis word, an I, J or K, a
+     * G28 or a G30 would run after the answer, from a target computed
+     * before it. */
+    if(gc_block->words.x || gc_block->words.y || gc_block->words.z ||
+       gc_block->words.i || gc_block->words.j || gc_block->words.k ||
+       gc_block->non_modal_command == NonModal_GoHome_0 || gc_block->non_modal_command == NonModal_GoHome_1)
+        return Status_GcodeAxisWordsExist;
     gc_block->words.p = gc_block->words.q = gc_block->words.r = Off;
     gc_block->user_mcode_sync = true;
     return Status_OK;
+}
+
+/* The answer's lens move: Z to machine z, X and Y where they are. It is
+ * one of the job's own moves, a rapid planned with the laser off, so a
+ * feed hold, the lid, and the cooling verdict act on it as on any other.
+ * It is not made inside the laser's armed window, where the job's cuts are
+ * planned for the focus it has, and a target outside the lens's range is
+ * refused here, with no alarm. False when the job is held or has ended;
+ * true with the lens there. */
+static bool lens_move (int code, float z)
+{
+    plan_line_data_t pl;
+    float target[N_AXIS];
+    char msg[160];
+
+    memcpy(target, gc_state.position, sizeof(target));
+    target[Z_AXIS] = z;
+
+    bool armed = gflaser_armed() || gflaser_arming();
+    if(armed || !grbl.check_travel_limits(target, sys.soft_limits, true, &sys.work_envelope)) {
+        snprintf(msg, sizeof(msg), "M%d: a lens move to Z%.3f %s: the job is held", code, (double)z,
+                 armed ? "is not made inside the laser's armed window" : "is outside the lens's range");
+        hold_job(msg);
+        return false;
+    }
+
+    plan_data_init(&pl);
+    pl.condition.rapid_motion = On;
+    if(mc_line(target, &pl) != Status_Handled)
+        return false;
+    gc_state.position[Z_AXIS] = z;
+    return protocol_buffer_synchronize();
 }
 
 static void mcodeExecute (sys_state_t state, parser_block_t *gc_block)
@@ -251,12 +308,18 @@ static void mcodeExecute (sys_state_t state, parser_block_t *gc_block)
         nanosleep(&nap, NULL);
     }
     bool answered = wait.answered, ok = wait.ok;
+    bool ended = sys.abort || (state_get() & (STATE_ALARM | STATE_ESTOP));
+    /* The lens move is part of the wait: gfmcode_waiting() stays true
+     * until the move's steps are in the stream. */
+    bool moved = ended || !(answered && ok && wait.move) || lens_move(code, wait.z);
     wait.active = false;
 
-    if(sys.abort || (state_get() & (STATE_ALARM | STATE_ESTOP))) {
+    if(ended) {
         fflog(LOG_NOTICE, "mcode: M%d (seq %u): the job ended while it waited", code, wait.seq);
         return;
     }
+    if(!moved)
+        return;
     if(answered && ok) {
         snprintf(msg, sizeof(msg), "M%d: done%s%s", code, wait.text[0] ? ": " : "", wait.text);
         report_message(msg, Message_Info);
