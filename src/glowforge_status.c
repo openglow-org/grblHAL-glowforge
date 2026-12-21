@@ -25,7 +25,11 @@
                     model, its floor, the curve and the corner gamma), the
                     exact [GC:...] modal report
                     the sender would get, the feed and rapid override
-                    percents, and the driver version. Rewritten on
+                    percents, the travel limits in force (travel: the
+                    low and high edge of X, Y and Z in machine
+                    millimeters, null for an axis that is not homed and
+                    so has no limit), and the driver version.
+                    Rewritten on
                     change and on a slow heartbeat so age stays honest.
 
   Edges only, never a feed: position, buffer fill and live feed rate
@@ -81,7 +85,7 @@ static double retry_at;
 static const char *fail_name;       /* the file and the error of the pass that failed */
 static int fail_errno;
 static bool settings_dirty = true;
-static char last_state[768];        /* the state JSON minus ts_mono */
+static char last_state[896];        /* the state JSON minus ts_mono */
 static double next_heartbeat;
 static on_settings_changed_ptr settings_changed_chain;
 
@@ -178,6 +182,8 @@ static bool publish_state (bool force)
         int feed, rapid;
         float gamma;
         const char *lamp, *why;     /* the indication's words: static strings */
+        uint8_t homed;
+        work_envelope_t envelope;
     } seen;
     sys_state_t st_now = state_get();
     const char *lamp, *why;
@@ -190,7 +196,9 @@ static bool publish_state (bool force)
                    gflaser_gamma() != seen.gamma ||
                    (int)sys.override.feed_rate != seen.feed ||
                    (int)sys.override.rapid_rate != seen.rapid ||
-                   !seen.lamp || strcmp(lamp, seen.lamp) != 0 || strcmp(why, seen.why) != 0;
+                   !seen.lamp || strcmp(lamp, seen.lamp) != 0 || strcmp(why, seen.why) != 0 ||
+                   sys.homed.mask != seen.homed ||
+                   memcmp(&sys.work_envelope, &seen.envelope, sizeof(seen.envelope)) != 0;
     if(!changed && mono_s() < next_heartbeat)
         return true;
     seen.state = st_now;
@@ -205,6 +213,19 @@ static bool publish_state (bool force)
     seen.rapid = (int)sys.override.rapid_rate;
     seen.lamp = lamp;
     seen.why = why;
+    seen.homed = sys.homed.mask;
+    seen.envelope = sys.work_envelope;
+
+    /* The limits the travel check holds a move to. It holds an axis only
+     * once it is homed, which Z always is: it has its lens window. */
+    char travel[3][40];
+    for(uint_fast8_t a = X_AXIS; a <= Z_AXIS; a++) {
+        if(sys.homed.mask & bit(a))
+            snprintf(travel[a], sizeof(travel[a]), "[%.3f,%.3f]",
+                     (double)sys.work_envelope.min.values[a], (double)sys.work_envelope.max.values[a]);
+        else
+            strcpy(travel[a], "null");
+    }
 
     char modals[256] = "";
     cap_len = 0;
@@ -227,6 +248,7 @@ static bool publish_state (bool force)
         "\"gamma\":%.2f},"
         "\"modals\":\"%s\","
         "\"overrides\":{\"feed\":%d,\"rapid\":%d},"
+        "\"travel\":{\"x\":%s,\"y\":%s,\"z\":%s},"
         "\"driver\":\"%s\"}",
         state_name(st), (int)sys.alarm, seen.alarm3,
         lamp, why,
@@ -242,6 +264,7 @@ static bool publish_state (bool force)
         (double)gflaser_gamma(),
         modals,
         (int)sys.override.feed_rate, (int)sys.override.rapid_rate,
+        travel[X_AXIS], travel[Y_AXIS], travel[Z_AXIS],
         hal.driver_version ? hal.driver_version : "");
 
     double now = mono_s();
